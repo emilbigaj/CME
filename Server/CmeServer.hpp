@@ -142,11 +142,11 @@ public:
 		// route it to the instrument's router.
 		_server.OrderTarget = [this](const Execution::OrderTarget& target)
 		{
-			RouterType* router = _routers[static_cast<size_t>(target.OrderHeader.InstrumentId)].get();
+			RouterType* router = _routers[static_cast<size_t>(target.OrderHeader.OrderId.InstrumentId())].get();
 			if (router != nullptr)
 				router->OnOrderTarget(target);
 			else
-				std::cout << "CmeServer: no router for instrument " << target.OrderHeader.InstrumentId
+				std::cout << "CmeServer: no router for instrument " << target.OrderHeader.OrderId.InstrumentId()
 				          << " (its segment is not served)\n";
 		};
 
@@ -438,10 +438,9 @@ private:
 
 		// Step 3: The order router, its events flowing back into the server.
 		const double tickSize = loaded.Header.AsInstrumentHeader().TickSize;
-		const int32_t ordersCapacity = _server.Context().ServerHeader().GetReadonlyRef().OrdersCapacity();
 		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID,
 			segment->Gateway.get(), tickSize, loaded.DisplayFactor,
-			_ilink3Config.Parties.Operator, _ilink3Config.Parties.Location, ordersCapacity);
+			_ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
 		router->OnOrderState = [this](const Execution::OrderState& state)
 		{
 			Execution::OrderState copy = state;
@@ -462,12 +461,12 @@ private:
 		// acknowledgment replays the newest revision from here.
 		router->ReadOrderTarget = [this](uint64_t clientOrderId)
 		{
-			return _server.Context().GetOrderTarget(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).Read();
+			return _server.Context().GetOrderTarget(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).GetReadonlyRef();
 		};
 		// The last acked state, for attributing fills — durable across router restarts.
 		router->ReadOrderState = [this](uint64_t clientOrderId)
 		{
-			return _server.Context().GetOrderState(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).Read();
+			return _server.Context().GetOrderState(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).GetReadonlyRef();
 		};
 		// Step 3b: The order lifecycle feeds the queue tracker across the segment's ring: sent
 		// starts the pending log at the price, the acknowledgment reconciles it, partial fills
@@ -607,14 +606,39 @@ private:
 			segment.Gateway->Poll();
 
 		// Step 3: Whatever is still unacknowledged was lost with the old connection.
-		for (const std::unique_ptr<RouterType>& router : _routers)
-			if (router != nullptr && router->GatewayUsed() == segment.Gateway.get())
-			{
-				const int32_t swept = router->SweepUnacknowledged();
-				if (swept > 0)
-					std::cout << "CmeServer: instrument " << router->InstrumentId() << ": failed "
-					          << swept << " orders the exchange never saw.\n";
-			}
+		SweepUnacknowledged(segment);
+	}
+
+	// After a reconnect and its recovery replay, fail any order the exchange never saw: one
+	// this segment server-acked (Active) but that carries no exchange order id — an acknowledged
+	// order would have replayed its report by now. The shared order states are the record (the
+	// router keeps none), so this scans them; it is a cold reconnect path.
+	void SweepUnacknowledged(Segment& segment)
+	{
+		const int32_t capacity = _server.Context().ServerHeader().GetReadonlyRef().OrdersCapacity();
+		int32_t swept = 0;
+		for (int32_t index = 0; index < capacity; ++index)
+		{
+			const Execution::OrderState state = _server.Context().GetOrderState(index).GetReadonlyRef();
+			if (state.OrderStateStatus != Execution::OrderStateStatus::Active
+			 || state.ExchangeOrderId != 0 || state.OrderHeader.OrderId == uint64_t{0})
+				continue;
+			const int32_t instrumentId = state.OrderHeader.OrderId.InstrumentId();
+			if (static_cast<size_t>(instrumentId) >= _routers.size()
+			 || _routers[static_cast<size_t>(instrumentId)] == nullptr
+			 || _routers[static_cast<size_t>(instrumentId)]->GatewayUsed() != segment.Gateway.get())
+				continue;
+			Execution::OrderRejected rejected{};
+			rejected.OrderHeader = state.OrderHeader;
+			rejected.OrderTargetAction = Execution::OrderTargetAction::Create;
+			rejected.OrderRejectedSource = Execution::OrderRejectedSource::Server;
+			rejected.OrderProfile = state.OrderProfile;
+			_server.OnOrderRejected(rejected, "session down: order never reached the exchange");
+			++swept;
+		}
+		if (swept > 0)
+			std::cout << "CmeServer: failed " << swept << " orders the exchange never saw on segment "
+			          << segment.Config.MarketSegmentID << ".\n";
 	}
 
 	// Pin the calling thread to its segment core at real-time priority; degrade loudly but

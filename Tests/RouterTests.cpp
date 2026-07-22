@@ -60,11 +60,19 @@ int main(int argc, char** argv)
 		// Capacity covers the full global-index space the packed id can carry (the test id below
 		// is a timestamp, so its index bits are arbitrary).
 		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize,
-			instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location,
-			/*ordersCapacity*/ 1 << 16);
+			instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location);
+		// Stand in for the server's shared order state: capture what the router publishes and
+		// hand it back, so the router can read the order's existence and exchange id (there is
+		// no real server behind this standalone test).
 		bool isResting = false;
+		Execution::OrderState lastState{};
+		router.ReadOrderState = [&](uint64_t clientOrderId)
+		{
+			return lastState.OrderHeader.OrderId == clientOrderId ? lastState : Execution::OrderState{};
+		};
 		router.OnOrderState = [&](const Execution::OrderState& state)
 		{
+			lastState = state;
 			std::cout << "\n-> OrderState: " << state.ToString() << "\n";
 			isResting = state.OrderStateStatus == Execution::OrderStateStatus::Active;
 		};
@@ -93,8 +101,11 @@ int main(int argc, char** argv)
 		target.OrderTargetAction = Execution::OrderTargetAction::Create;
 		target.OrderTargetStatus = Execution::OrderStateStatus::Active;
 		// A unique id per run (the exchange rejects a duplicate ClOrdID within a session/day).
-		target.OrderHeader.ClientOrderId = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
-		target.OrderHeader.InstrumentId = 0;
+		// The instrument id (0, matching the router) and the other ids are packed inside.
+		Execution::OrderId clientOrderId{};
+		clientOrderId.Generation(static_cast<uint32_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch));
+		clientOrderId.InstrumentId(0);
+		target.OrderHeader.OrderId = clientOrderId;
 		target.OrderHeader.Seq = 0;
 		target.OrderProfile.Ticks = ticks;
 		target.OrderProfile.Quantity = 1;   // positive quantity = buy
@@ -124,7 +135,7 @@ int main(int argc, char** argv)
 				Execution::OrderTarget cancel = target;
 				cancel.OrderTargetAction = Execution::OrderTargetAction::Cancel;
 				cancel.OrderHeader.Seq = 2;
-				std::cout << "Routing cancel for order " << cancel.OrderHeader.ClientOrderId << "\n";
+				std::cout << "Routing cancel for order " << cancel.OrderHeader.OrderId << "\n";
 				router.OnOrderTarget(cancel);
 				cancelSent = true;
 			}

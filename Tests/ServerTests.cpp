@@ -151,17 +151,17 @@ int main(int argc, char** argv)
 
 		Tools::Bitset64 isOrderActive;
 		Execution::OrderTarget target{};
-		target.OrderHeader.ClientId = clientId;
-		target.OrderHeader.StrategyId = clientId;
-		target.OrderHeader.InstrumentId = instrumentId;
+		// The client, strategy, and instrument ids are packed inside the client order id; the
+		// allocator then assigns this order's slot and generation.
+		target.OrderHeader.OrderId.ClientId(clientId).StrategyId(clientId).InstrumentId(instrumentId);
 		target.OrderHeader.Seq = 1;
 		target.OrderTargetAction = Execution::OrderTargetAction::Create;
 		target.OrderTargetStatus = Execution::OrderStateStatus::Active;
 		target.OrderProfile.Ticks = ticks;
 		target.OrderProfile.Quantity = 1;
-		if (!Execution::OrderIdAllocator::TryAllocate(isOrderActive, clientId, instrumentId, target.OrderHeader.ClientOrderId))
+		if (!Execution::OrderIdAllocator::TryAllocate(isOrderActive, target.OrderHeader.OrderId))
 			throw std::runtime_error("could not allocate a client order id");
-		const int32_t globalOrderIndex = target.OrderHeader.GlobalOrderIndex();
+		const int32_t globalOrderIndex = target.OrderHeader.OrderId.GlobalIndex();
 		orderTargets[globalOrderIndex].Write(target);
 		socket.Write(/*channel*/ 2, target);
 		std::cout << "Sent create: buy 1 @ ticks " << ticks << " (" << ticks * tickSize << ")." << std::endl;
