@@ -23,6 +23,7 @@
 // into a wire price is a single multiply.
 
 #include "ILink3Sbe.hpp"
+#include "TickDivider.hpp"
 #include "MarketSegmentGateway.hpp"
 #include "Wire.hpp"
 #include "Order.hpp"             // Execution::OrderTarget / OrderState / OrderRejected / Fill
@@ -47,7 +48,7 @@ class BasicInstrumentRouter
 	int32_t _instrumentId;                 // the server's compact id for this instrument
 	int32_t _securityId;                   // CME's id, named on the wire
 	Gateway* _gateway;                     // the session this instrument's orders go out on
-	int64_t _globexTickMantissa;           // wire price step (PRICE9 mantissa) per one server tick
+	Schema::TickDivider _divider;          // exact tick<->price conversion for this instrument
 	std::string _senderId;                 // operator id stamped on each order (built once)
 	std::string _location;                 // desk location stamped on each order (built once)
 
@@ -156,7 +157,7 @@ public:
 		  _gateway(gateway),
 		  // One server tick = tickSize display units = tickSize/displayFactor raw Globex units;
 		  // times a billion gives the nine-decimal mantissa the wire carries.
-		  _globexTickMantissa(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL),
+		  _divider(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL),
 		  _senderId(senderId),
 		  _location(location)
 	{
@@ -336,7 +337,7 @@ private:
 		const uint64_t clientOrderId = target.OrderHeader.OrderId;
 		const SideReq side = target.OrderProfile.Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
 		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
-		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _globexTickMantissa;
+		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _divider.Step();
 
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
@@ -388,7 +389,7 @@ private:
 
 		const SideReq side = target.OrderProfile.Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
 		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
-		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _globexTickMantissa;
+		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _divider.Step();
 
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
@@ -513,7 +514,7 @@ private:
 	Execution::OrderProfile ProfileFrom(int64_t priceMantissa, uint32_t orderQty, SideReq side) const
 	{
 		Execution::OrderProfile profile{};
-		profile.Ticks = _globexTickMantissa != 0 ? static_cast<int32_t>(priceMantissa / _globexTickMantissa) : 0;
+		profile.Ticks = static_cast<int32_t>(_divider.ToTicks(priceMantissa));
 		profile.Quantity = SignedQuantity(orderQty, side);
 		return profile;
 	}

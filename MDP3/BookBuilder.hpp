@@ -29,6 +29,7 @@
 #include "PacketWalker.hpp"
 #include "QueueTracker.hpp"
 #include "Mdp3Sbe.hpp"
+#include "TickDivider.hpp"
 #include "Tick.hpp"        // Data::MarketByPrice / Trade / Level / TickHeader
 #include "Timestamp.hpp"
 
@@ -59,7 +60,7 @@ class BookBuilder
 	{
 		int32_t SecurityID = 0;
 		int32_t InstrumentId = 0;
-		int64_t GlobexTickMantissa = 0;   // price mantissa per one tick
+		Schema::TickDivider TickDivider;   // exact price-mantissa -> tick conversion for this instrument
 		uint32_t LastRptSeq = 0;          // the instrument's own update sequence (resync anchor)
 		bool Synced = false;              // false until a snapshot has rebuilt this book
 	};
@@ -118,7 +119,7 @@ public:
 		Instrument instrument;
 		instrument.SecurityID = securityId;
 		instrument.InstrumentId = instrumentId;
-		instrument.GlobexTickMantissa = static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL;
+		instrument.TickDivider.Set(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL);
 		_instruments.push_back(instrument);
 		++_staleCount;   // stale until its first snapshot
 		_pending.push_back(Pending{});
@@ -292,7 +293,7 @@ private:
 		// Step 3: A bulk window-edge delete names one price and clears everything at or beyond
 		// it toward the top (delete-thru) or the bottom (delete-from); expand it against the
 		// pending state and the current book into per-level removals.
-		const int32_t ticks = static_cast<int32_t>(entry.MDEntryPx.Mantissa / instrument.GlobexTickMantissa);
+		const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 		if (entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom)
 		{
 			++BulkDeletes;
@@ -393,7 +394,7 @@ private:
 			Data::Level* side = isBid ? bidLevels : askLevels;
 			int32_t& count = isBid ? bidsCount : asksCount;
 			if (count < MaxTickLevels / 2)
-				side[count++] = Data::Level{static_cast<int32_t>(entry.MDEntryPx.Mantissa / instrument.GlobexTickMantissa), entry.MDEntrySize};
+				side[count++] = Data::Level{static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa)), entry.MDEntrySize};
 		}
 
 		// Step 3: Removals: whatever the book holds that the snapshot no longer shows.
@@ -532,7 +533,7 @@ private:
 
 			// Step 2: Hand it over in the order path's tick scale.
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
-			const int32_t ticks = static_cast<int32_t>(level.MDEntryPx.Mantissa / instrument.GlobexTickMantissa);
+			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(level.MDEntryPx.Mantissa));
 			Queue.OnOrderEvent(level.SecurityID, isBid, ticks, orderEntry.OrderID,
 				orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, orderEntry.OrderUpdateAction);
 		}
@@ -553,7 +554,7 @@ private:
 			if (slot < 0)
 				continue;
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
-			const int32_t ticks = static_cast<int32_t>(entry.MDEntryPx.Mantissa / instrument.GlobexTickMantissa);
+			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 
 			// This message speaks in level actions; translate to the order actions (the bulk
 			// window-shift actions carry no order detail and do not occur here).
@@ -588,7 +589,7 @@ private:
 			.SendingTimestamp = sendingTimestamp,
 			.NicTimestamp = nicTimestamp,
 		};
-		trade.Level.Ticks = static_cast<int32_t>(entry.MDEntryPx.Mantissa / instrument.GlobexTickMantissa);
+		trade.Level.Ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 		trade.Level.Quantity = entry.MDEntrySize;
 		trade.Direction = entry.AggressorSide == AggressorSide::Buy ? int8_t(1)
 		                : entry.AggressorSide == AggressorSide::Sell ? int8_t(-1) : int8_t(0);
