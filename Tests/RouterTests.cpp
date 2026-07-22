@@ -70,13 +70,13 @@ int main(int argc, char** argv)
 		{
 			return lastState.OrderHeader.OrderId == clientOrderId ? lastState : Execution::OrderState{};
 		};
-		router.OnOrderState = [&](const Execution::OrderState& state)
+		router.OrderState = [&](const Execution::OrderState& state)
 		{
 			lastState = state;
 			std::cout << "\n-> OrderState: " << state.ToString() << "\n";
 			isResting = state.OrderStateStatus == Execution::OrderStateStatus::Active;
 		};
-		router.OnOrderRejected = [](const Execution::OrderRejected& rejected, const std::string& text)
+		router.OrderRejected = [](const Execution::OrderRejected& rejected, const std::string& text)
 		{
 			std::cout << "\n-> OrderRejected (" << text << "): " << rejected.ToString() << "\n";
 		};

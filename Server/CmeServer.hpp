@@ -441,7 +441,7 @@ private:
 		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID,
 			segment->Gateway.get(), tickSize, loaded.DisplayFactor,
 			_ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
-		router->OnOrderState = [this](const Execution::OrderState& state)
+		router->OrderState = [this](const Execution::OrderState& state)
 		{
 			Execution::OrderState copy = state;
 			_server.OnOrderState(copy);
@@ -451,7 +451,7 @@ private:
 			Execution::Fill copy = fill;
 			_server.OnFill(copy);
 		};
-		router->OnOrderRejected = [this](const Execution::OrderRejected& rejected, const std::string& text)
+		router->OrderRejected = [this](const Execution::OrderRejected& rejected, const std::string& text)
 		{
 			Execution::OrderRejected copy = rejected;
 			_server.OnOrderRejected(copy, text);

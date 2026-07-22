@@ -19,8 +19,10 @@
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"
 #include "Hmac.hpp"
+#include "String.hpp"
 #include "Timestamp.hpp"
 
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -135,13 +137,24 @@ inline size_t EncodeEstablish(const ILink3Config& config, uint64_t uuid, uint64_
 	return FrameMessage(dst, Establish::TemplateId, Establish::BlockLength, &establish, sizeof(establish), sizeof(uint16_t));
 }
 
+// Write the client order id into a message's text ClOrdID field, on the stack — the id rides
+// to the exchange as decimal text, and formatting it here keeps every order builder allocation
+// free (a std::string would heap-allocate on the hot path).
+inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId)
+{
+	char buffer[24];
+	char* end = std::to_chars(buffer, buffer + sizeof(buffer) - 1, clientOrderId).ptr;
+	*end = '\0';
+	clOrdId.Set(buffer);
+}
+
 // Build a Limit-order NewOrderSingle with every optional field set to its "not present"
 // value. Getting these sentinels wrong is a classic source of rejects, so they are set once
 // here: a zero would be read as a real price or quantity. Price is in units of ten-to-the
 // minus-nine. The gateway fills SeqNum and SendingTimeEpoch when it sends, so they are left
 // zero here.
 inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa,
-                                    const std::string& clOrdId, const std::string& senderId,
+                                    uint64_t clientOrderId, const std::string& senderId,
                                     uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location,
                                     bool manual = false)
 {
@@ -158,7 +171,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 	order.SecurityID = securityId;
 	order.Side = side;
 	order.SenderID = senderId;
-	order.ClOrdID = clOrdId;
+	SetClientOrderId(order.ClOrdID, clientOrderId);
 	order.PartyDetailsListReqID = partyDetailsListReqId;
 	order.OrderRequestID = orderRequestId;
 	order.Location = location;
@@ -185,7 +198,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 // own id (returned on the acceptance report), so it needs no party details of its own. The
 // gateway fills SeqNum and SendingTimeEpoch when it sends.
 inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
-                                    const std::string& clOrdId, const std::string& senderId,
+                                    uint64_t clientOrderId, const std::string& senderId,
                                     uint64_t orderRequestId, const std::string& location,
                                     bool manual = false)
 {
@@ -194,7 +207,7 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 	cancel.PartyDetailsListReqID = 0;                       // references an existing order; no parties
 	cancel.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	cancel.SenderID = senderId;
-	cancel.ClOrdID = clOrdId;
+	SetClientOrderId(cancel.ClOrdID, clientOrderId);
 	cancel.OrderRequestID = orderRequestId;
 	cancel.Location = location;
 	cancel.SecurityID = securityId;
@@ -208,8 +221,8 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 // present" value. The gateway fills SeqNum and SendingTimeEpoch when it sends.
 inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
                                             uint32_t quantity, int64_t priceMantissa,
-                                            const std::string& senderId, uint64_t orderRequestId,
-                                            const std::string& location, bool manual = false)
+                                            uint64_t clientOrderId, const std::string& senderId,
+                                            uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The "absent" values for the optional fields.
 	constexpr int64_t PriceNull = INT64_MAX;
@@ -224,6 +237,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	replace.SecurityID = securityId;
 	replace.Side = side;
 	replace.SenderID = senderId;
+	SetClientOrderId(replace.ClOrdID, clientOrderId);
 	replace.OrderID = exchangeOrderId;
 	replace.OrderRequestID = orderRequestId;
 	replace.Location = location;

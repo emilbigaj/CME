@@ -29,7 +29,7 @@
 #include "PacketWalker.hpp"
 #include "QueueTracker.hpp"
 #include "Mdp3Sbe.hpp"
-#include "TickDivider.hpp"
+#include "TickDivision.hpp"
 #include "Tick.hpp"        // Data::MarketByPrice / Trade / Level / TickHeader
 #include "Timestamp.hpp"
 
@@ -60,7 +60,7 @@ class BookBuilder
 	{
 		int32_t SecurityID = 0;
 		int32_t InstrumentId = 0;
-		Schema::TickDivider TickDivider;   // exact price-mantissa -> tick conversion for this instrument
+		Schema::TickDivision TickDivider;   // exact price-mantissa -> tick conversion for this instrument
 		uint32_t LastRptSeq = 0;          // the instrument's own update sequence (resync anchor)
 		bool Synced = false;              // false until a snapshot has rebuilt this book
 	};

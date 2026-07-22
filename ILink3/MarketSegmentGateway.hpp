@@ -356,95 +356,37 @@ public:
 		return message.TemplateId;
 	}
 
-	// Send a new order. A session with pre-registered parties sends just the order, referencing
-	// the registered id. An on-demand session pairs it with a PartyDetailsDefinitionRequest
-	// carrying the parties (id 0) sent immediately before — CME applies the just-defined parties
-	// to it. The caller only fills the order details; the gateway stamps the party id, sequence
-	// numbers, and send times. Returns false if the session is not open.
-	bool SendNewOrderSingle(NewOrderSingle order)
+	// Send one order-management message — a new order, a cancel, or a replace, which share the
+	// party id, sequence, and send-time fields stamped here. A pre-registered session sends
+	// just the message referencing its registered party id; an on-demand session pairs it with
+	// a PartyDetailsDefinitionRequest carrying the parties (id 0) sent immediately before it,
+	// which CME applies to what follows. The caller fills only the order details; the gateway
+	// stamps the party id, sequence number, and send time. Returns false if the session is not
+	// open (or the send found the connection dead).
+	template <typename Message>
+	bool SendOrder(Message message)
 	{
 		// Step 1: Only send on an open session.
 		if (_state != SessionState::Established)
 			return false;
 
-		// Step 2: On-demand only: define the parties for this order (id 0) as its own message.
+		// Step 2: On-demand only: define the parties for this message (id 0) as its own
+		// message, sent immediately before it.
 		if (_partyDetailsListId == 0)
 		{
-			const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0,
+			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0,
 				_outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
 			++_outboundSeqNo;
 			PersistSequences();
-			SendFramed(length);
+			SendFramed(partyLength);
 		}
 
-		// Step 3: Send the order referencing the session's party id. Stamp the fields the
-		// gateway owns: this message's sequence number and send time.
-		order.PartyDetailsListReqID = _partyDetailsListId;
-		order.SeqNum = _outboundSeqNo;
-		order.SendingTimeEpoch = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
-		const size_t length = FrameMessage(_sendBuffer, NewOrderSingle::TemplateId, NewOrderSingle::BlockLength, &order, sizeof(order), 0);
-		++_outboundSeqNo;
-		PersistSequences();
-		SendFramed(length);
-		return _state == SessionState::Established;   // false when the send found the connection dead
-	}
-
-	// Send an order cancel. Every order-management message carries the session's party id — the
-	// cancel included — so a pre-registered session sends just the cancel, and an on-demand
-	// session pairs it with a party-details definition (id 0) sent immediately before. The
-	// gateway stamps the sequence numbers and send times. Returns false if the session is not open.
-	bool SendOrderCancel(OrderCancelRequest cancel)
-	{
-		// Step 1: Only send on an open session.
-		if (_state != SessionState::Established)
-			return false;
-
-		// Step 2: On-demand only: define the parties for this message (id 0) as its own message.
-		if (_partyDetailsListId == 0)
-		{
-			const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0,
-				_outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
-			++_outboundSeqNo;
-			PersistSequences();
-			SendFramed(length);
-		}
-
-		// Step 3: Send the cancel referencing the session's party id.
-		cancel.PartyDetailsListReqID = _partyDetailsListId;
-		cancel.SeqNum = _outboundSeqNo;
-		cancel.SendingTimeEpoch = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
-		const size_t length = FrameMessage(_sendBuffer, OrderCancelRequest::TemplateId, OrderCancelRequest::BlockLength, &cancel, sizeof(cancel), 0);
-		++_outboundSeqNo;
-		PersistSequences();
-		SendFramed(length);
-		return _state == SessionState::Established;   // false when the send found the connection dead
-	}
-
-	// Send an order replace (new price/size for a working order). Like every order-management
-	// message it carries the session's party id; an on-demand session pairs it with a
-	// party-details definition (id 0) sent immediately before it. The gateway stamps the
-	// sequence numbers and send times. Returns false if the session is not open.
-	bool SendOrderCancelReplace(OrderCancelReplaceRequest replace)
-	{
-		// Step 1: Only send on an open session.
-		if (_state != SessionState::Established)
-			return false;
-
-		// Step 2: On-demand only: define the parties for this message (id 0) as its own message.
-		if (_partyDetailsListId == 0)
-		{
-			const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0,
-				_outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
-			++_outboundSeqNo;
-			PersistSequences();
-			SendFramed(length);
-		}
-
-		// Step 3: Send the replace referencing the session's party id.
-		replace.PartyDetailsListReqID = _partyDetailsListId;
-		replace.SeqNum = _outboundSeqNo;
-		replace.SendingTimeEpoch = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
-		const size_t length = FrameMessage(_sendBuffer, OrderCancelReplaceRequest::TemplateId, OrderCancelReplaceRequest::BlockLength, &replace, sizeof(replace), 0);
+		// Step 3: Stamp the fields the gateway owns — party id, this message's sequence number,
+		// and send time — then frame and send.
+		message.PartyDetailsListReqID = _partyDetailsListId;
+		message.SeqNum = _outboundSeqNo;
+		message.SendingTimeEpoch = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
+		const size_t length = FrameMessage(_sendBuffer, Message::TemplateId, Message::BlockLength, &message, sizeof(message), 0);
 		++_outboundSeqNo;
 		PersistSequences();
 		SendFramed(length);

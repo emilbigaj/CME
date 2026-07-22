@@ -106,9 +106,9 @@ int main(int argc, char** argv)
 		// caller supplies the desk sender id and location from config.
 		ILink3::NewOrderSingle order = ILink3::NewLimitOrder(
 			securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa,
-			/*clOrdId*/ "CELERITY0001", /*senderId*/ config.Parties.Operator,
+			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.Operator,
 			/*partyDetailsListReqId*/ 0, /*orderRequestId*/ 1, /*location*/ config.Parties.Location);
-		gateway.SendNewOrderSingle(order);
+		gateway.SendOrder(order);
 
 		// Step 7: Poll for a fixed few seconds so every reply arrives.
 		const int64_t start = Tools::Timestamp::UtcNow().NanosSinceEpoch;

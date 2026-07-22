@@ -23,7 +23,7 @@
 // into a wire price is a single multiply.
 
 #include "ILink3Sbe.hpp"
-#include "TickDivider.hpp"
+#include "TickDivision.hpp"
 #include "MarketSegmentGateway.hpp"
 #include "Wire.hpp"
 #include "Order.hpp"             // Execution::OrderTarget / OrderState / OrderRejected / Fill
@@ -48,7 +48,7 @@ class BasicInstrumentRouter
 	int32_t _instrumentId;                 // the server's compact id for this instrument
 	int32_t _securityId;                   // CME's id, named on the wire
 	Gateway* _gateway;                     // the session this instrument's orders go out on
-	Schema::TickDivider _divider;          // exact tick<->price conversion for this instrument
+	Schema::TickDivision _tickDivision;          // exact tick<->price conversion for this instrument
 	std::string _senderId;                 // operator id stamped on each order (built once)
 	std::string _location;                 // desk location stamped on each order (built once)
 
@@ -57,7 +57,7 @@ class BasicInstrumentRouter
 	// What one in-flight request asked for, keyed by its session-unique id: the revision and
 	// the requested price/size. Acknowledgments describe the order themselves, but a REJECT
 	// describes nothing — the saved profile is the only record of what was refused.
-	struct Request
+	struct OrderRequest
 	{
 		uint64_t RequestId = 0;   // 0 = empty slot (never a real id; the counter is clock-seeded)
 		int32_t Seq = 0;
@@ -74,7 +74,7 @@ class BasicInstrumentRouter
 	class OrderRequestRing
 	{
 		static constexpr uint64_t Capacity = 1 << 16;
-		std::vector<Request> _entries = std::vector<Request>(Capacity);
+		std::vector<OrderRequest> _entries = std::vector<OrderRequest>(Capacity);
 		uint64_t _writeIndex = 0;
 		uint64_t _readIndex = 0;
 
@@ -82,13 +82,13 @@ class BasicInstrumentRouter
 		// Remember what `requestId` asked for; always claims the next slot.
 		void Push(uint64_t requestId, int32_t seq, Execution::OrderProfile profile)
 		{
-			_entries[_writeIndex & (Capacity - 1)] = Request{requestId, seq, profile};
+			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{requestId, seq, profile};
 			++_writeIndex;
 		}
 
 		// Find `requestId`, hand back its request, and free the slot; empty on a miss. The
 		// scan is bounded by the genuinely outstanding window.
-		Request Take(uint64_t requestId)
+		OrderRequest Take(uint64_t requestId)
 		{
 			// Step 1: A lapped ring has lost its oldest entries; never scan what is gone.
 			if (_writeIndex - _readIndex > Capacity)
@@ -97,17 +97,17 @@ class BasicInstrumentRouter
 			// Step 2: Oldest first; on the find, free the slot and compact the frontier.
 			for (uint64_t index = _readIndex; index < _writeIndex; ++index)
 			{
-				Request& entry = _entries[index & (Capacity - 1)];
+				OrderRequest& entry = _entries[index & (Capacity - 1)];
 				if (entry.RequestId == requestId && requestId != 0)
 				{
-					const Request taken = entry;
+					const OrderRequest taken = entry;
 					entry.RequestId = 0;   // taken (0 marks the slot empty)
 					while (_readIndex < _writeIndex && _entries[_readIndex & (Capacity - 1)].RequestId == 0)
 						++_readIndex;   // compact past consumed slots at the front
 					return taken;
 				}
 			}
-			return Request{};
+			return OrderRequest{};
 		}
 	};
 	OrderRequestRing _requests;
@@ -128,8 +128,8 @@ class BasicInstrumentRouter
 public:
 	// Called with the server's events for this instrument once each execution report is decoded.
 	// The owner wires these to the server (or, in a test, to a printer).
-	std::function<void(const Execution::OrderState&)> OnOrderState;
-	std::function<void(const Execution::OrderRejected&, const std::string&)> OnOrderRejected;
+	std::function<void(const Execution::OrderState&)> OrderState;
+	std::function<void(const Execution::OrderRejected&, const std::string&)> OrderRejected;
 	std::function<void(const Execution::Fill&)> OnFill;
 
 	// Wired by the owner: the strategy's latest order target for a client order id, straight
@@ -157,7 +157,7 @@ public:
 		  _gateway(gateway),
 		  // One server tick = tickSize display units = tickSize/displayFactor raw Globex units;
 		  // times a billion gives the nine-decimal mantissa the wire carries.
-		  _divider(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL),
+		  _tickDivision(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL),
 		  _senderId(senderId),
 		  _location(location)
 	{
@@ -167,14 +167,65 @@ public:
 	int32_t SecurityID() const { return _securityId; }
 	const Gateway* GatewayUsed() const { return _gateway; }
 
-	// Route one order intent from the server to CME.
+	// Route one order intent from the server to CME — one body for create, amend, and cancel.
+	// The prologue resolves everything the wire needs once (the acked order, side, size, price,
+	// request id); only the message built differs per action. A cancel or replace goes out
+	// immediately, locating the order by its constant client order id (tag 11) — no wait for
+	// the create's acknowledgment, since the exchange processes this session's messages in
+	// order — with the exchange's own id (tag 37) supplied once known and absent before then.
 	void OnOrderTarget(const Execution::OrderTarget& target)
 	{
-		switch (target.OrderTargetAction)
+		const Execution::OrderTargetAction action = target.OrderTargetAction;
+		const uint64_t clientOrderId = target.OrderHeader.OrderId;
+		const Execution::OrderState acked = LastAcked(clientOrderId);
+
+		// Step 1: A cancel or replace must name an order the shared state knows; reject the
+		// exact target at once so the strategy is never left believing a dropped intent works.
+		const bool isCreate = action == Execution::OrderTargetAction::Create;
+		if (!isCreate && !(acked.OrderHeader.OrderId == clientOrderId))
 		{
-			case Execution::OrderTargetAction::Create: SendNew(target); break;
-			case Execution::OrderTargetAction::Amend:  SendReplace(target); break;
-			case Execution::OrderTargetAction::Cancel: SendCancel(target); break;
+			Tools::Bitset64 reasons{};
+			reasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::OrderNotFound));
+			OnOrderRejected(target.OrderHeader, action, Execution::OrderRejectedSource::Server,
+				target.OrderProfile, reasons, "Order Not Found");
+			return;
+		}
+
+		// Step 2: The shared wire ingredients. A cancel carries no price/size of its own, so
+		// its side is the resting order's; tag 37 is uInt64NULL until the exchange's id is known.
+		const bool isCancel = action == Execution::OrderTargetAction::Cancel;
+		const SideReq side = (isCancel ? acked.OrderProfile : target.OrderProfile).Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
+		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
+		const int64_t priceMantissa = _tickDivision.ToPriceMantissa(target.OrderProfile.Ticks);
+		const uint64_t exchangeOrderId = acked.ExchangeOrderId != 0 ? acked.ExchangeOrderId : UINT64_MAX;
+		const bool isManual = !target.OrderHeader.OrderId.IsAlgoOrder();
+		const uint64_t requestId = _gateway->NextOrderRequestId();
+		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
+		if (!isCancel && OnOrderSent)
+			OnOrderSent(clientOrderId, target.OrderProfile.Ticks, static_cast<int32_t>(quantity), side == SideReq::Buy);
+
+		// Step 3: Build and send this action's wire message. Each builder stamps the client
+		// order id into the message's ClOrdID itself, on the stack.
+		bool sent = false;
+		if (isCreate)
+			sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa,
+				clientOrderId, _senderId, 0, requestId, _location, isManual));
+		else if (isCancel)
+			sent = _gateway->SendOrder(NewCancel(_securityId, side, exchangeOrderId,
+				clientOrderId, _senderId, requestId, _location, isManual));
+		else
+			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId,
+				quantity, priceMantissa, clientOrderId, _senderId, requestId, _location, isManual));
+
+		// Step 4: A failed send means the session is down and the exchange never saw the
+		// message: fail an unsent create outright; a cancel/replace leaves the order working.
+		if (!sent)
+		{
+			if (isCreate)
+				FailUnsent(clientOrderId);
+			else
+				RejectModify(clientOrderId, action, "session down: request not sent",
+					target.OrderHeader.Seq, target.OrderProfile);
 		}
 	}
 
@@ -195,8 +246,9 @@ public:
 		}
 	}
 
-	// Reconcile one execution report and publish the resulting server event: the message's
-	// template selects the report type, and the report reconciles itself below.
+	// Reconcile one execution report and publish the resulting server event: a state change
+	// (accept, replace, cancel, trade) advances the order; a reject changes no state and only
+	// mirrors back the target refused.
 	void OnExecutionReport(const FramedMessage& message)
 	{
 		switch (message.TemplateId)
@@ -206,19 +258,18 @@ public:
 			case ExecutionReportCancel::TemplateId:        OnOrderChanged(*message.As<ExecutionReportCancel>()); break;
 			case ExecutionReportTradeOutright::TemplateId: OnOrderChanged(*message.As<ExecutionReportTradeOutright>()); break;
 			case ExecutionReportReject::TemplateId:        OnOrderChanged(*message.As<ExecutionReportReject>()); break;
-			case OrderCancelReject::TemplateId:            OnOrderChanged(*message.As<OrderCancelReject>()); break;
-			case OrderCancelReplaceReject::TemplateId:     OnOrderChanged(*message.As<OrderCancelReplaceReject>()); break;
+			case OrderCancelReject::TemplateId:            OnOrderReject(*message.As<OrderCancelReject>()); break;
+			case OrderCancelReplaceReject::TemplateId:     OnOrderReject(*message.As<OrderCancelReplaceReject>()); break;
 			default: break;
 		}
 	}
 
-	// Reconcile any execution report — one body for every kind, reading the wire report in
-	// place (no copy). The report's own type picks the branch at compile time, so each branch
-	// sees exactly the fields that report carries. The prologue resolves the order and the
-	// revision once; the branch publishes. A fill is the telling exception: it answers no
-	// request, so it consumes none and keeps the last acked revision — a trade re-confirms
-	// nothing. Everything published follows the seam's contract: an OrderState always carries
-	// the last acked revision and profile; an OrderRejected mirrors the exact target refused.
+	// Reconcile one state-changing report — accept, replace, cancel, trade, or a refused
+	// create (the order dies, so its state changes too) — reading the wire report in place
+	// (no copy). Every one ends in the single OnOrderState at the tail; only the status and
+	// the filled count vary. A trade additionally emits the fill, a refused create the
+	// rejection. The revision is the echoed request's, falling back to the last acked when no
+	// request answers (a trade, or a replay whose request has aged out of the ring).
 	template <typename Report>
 	void OnOrderChanged(const Report& report)
 	{
@@ -226,185 +277,85 @@ public:
 		if (!TryParseClientOrderId(report.ClOrdID, clientOrderId))
 			return;
 		const Tools::Timestamp exchangeTime(static_cast<int64_t>(report.TransactTime));
-		const Execution::OrderState acked = LastAcked(clientOrderId);
+
+		OrderRequest request{};
+		if constexpr (!std::is_same_v<Report, ExecutionReportTradeOutright>)   // a trade answers no request
+			request = _requests.Take(report.OrderRequestID);
+		const int32_t seq = !request.IsEmpty() ? request.Seq : LastAcked(clientOrderId).OrderHeader.Seq;
+
+		// CME's echo is the authority on the order itself: every report here carries the
+		// order's own price/size/side (a trade's LastPx/LastQty price the execution, not the
+		// order — the fill below uses those).
+		const Execution::OrderProfile orderProfile = ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side);
+		Execution::OrderStateStatus status = Execution::OrderStateStatus::Active;
+		int32_t quantityFilled = 0;
 
 		if constexpr (std::is_same_v<Report, ExecutionReportTradeOutright>)
 		{
-			// A trade on the working order: publish the fill, then the order's advanced state.
+			// The execution itself, priced at the trade (tag 31/32), not at the order.
 			Execution::Fill fill{};
-			fill.OrderHeader = MakeHeader(clientOrderId, acked.OrderHeader.Seq, exchangeTime);
+			fill.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTime);
 			fill.FillType = report.AggressorIndicator == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
-			fill.FillId = report.SecExecID;
+			fill.FillId = report.SideTradeID;   // the exchange's unique per-trade id (tag 1506)
 			fill.OrderProfile = ProfileFrom(report.LastPx.Mantissa, report.LastQty, report.Side);
 			if (OnFill)
 				OnFill(fill);
 
-			const bool done = report.LeavesQty == 0;
-			if (done && OnOrderDone)
+			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
+			quantityFilled = SignedQuantity(report.CumQty, report.Side);
+			if (status == Execution::OrderStateStatus::Done && OnOrderDone)
 				OnOrderDone(clientOrderId);
-			else if (!done && OnOrderQuantity)
+			else if (status == Execution::OrderStateStatus::Active && OnOrderQuantity)
 				OnOrderQuantity(clientOrderId, static_cast<int32_t>(report.LeavesQty));
-
-			// The resting profile and revision are the last acked (the report's own price/size
-			// back the rare case where no ack has landed yet).
-			const Execution::OrderProfile resting = acked.OrderHeader.OrderId == clientOrderId
-				? acked.OrderProfile : ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side);
-			PublishState(clientOrderId, acked.OrderHeader.Seq,
-				done ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active,
-				resting, SignedQuantity(report.CumQty, report.Side), exchangeTime, report.OrderID);
 		}
-		else
+		else if constexpr (std::is_same_v<Report, ExecutionReportCancel>)
 		{
-			// Every other report answers a request: the echo resolves the revision, and on a
-			// reject the exact price/size that was refused (the report carries neither).
-			const Request request = _requests.Take(report.OrderRequestID);
-			const int32_t seq = !request.IsEmpty() ? request.Seq : acked.OrderHeader.Seq;
-
-			if constexpr (std::is_same_v<Report, ExecutionReportNew>)
-			{
-				// Accepted: adopt CME's order id (the preferred locator from now on), arm the
-				// queue, and publish the confirmed state. Any cancel/replace that arrived while
-				// the create was in flight was already sent — it located the order by its client
-				// order id — so there is nothing to replay here.
-				if (OnOrderLive)
-					OnOrderLive(clientOrderId, report.OrderID);
-				PublishState(clientOrderId, seq, Execution::OrderStateStatus::Active,
-					ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side), 0, exchangeTime, report.OrderID);
-			}
-			else if constexpr (std::is_same_v<Report, ExecutionReportModify>)
-			{
-				// Replace confirmed: the new price/size is now the order's state.
-				if (OnOrderLive)
-					OnOrderLive(clientOrderId, report.OrderID);
-				PublishState(clientOrderId, seq, Execution::OrderStateStatus::Active,
-					ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side),
-					SignedQuantity(report.CumQty, report.Side), exchangeTime, report.OrderID);
-			}
-			else if constexpr (std::is_same_v<Report, ExecutionReportCancel>)
-			{
-				// Cancelled and done; it rested at the last acked profile until now.
-				PublishState(clientOrderId, seq, Execution::OrderStateStatus::Done, acked.OrderProfile, 0, exchangeTime, report.OrderID);
-				if (OnOrderDone)
-					OnOrderDone(clientOrderId);
-			}
-			else if constexpr (std::is_same_v<Report, ExecutionReportReject>)
-			{
-				// The order never worked: publish the rejection mirroring the exact create target
-				// refused (the saved request, else the echo).
-				if (OnOrderDone)
-					OnOrderDone(clientOrderId);
-				const Execution::OrderProfile refused = !request.IsEmpty() ? request.OrderProfile
-					: ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side);
-				PublishRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
-					Execution::OrderRejectedSource::Exchange, refused, {}, report.Text.ToString());
-			}
-			else if constexpr (std::is_same_v<Report, OrderCancelReject> || std::is_same_v<Report, OrderCancelReplaceReject>)
-			{
-				// The order stays working as it was; publish the rejection mirroring the exact
-				// cancel/replace target refused.
-				constexpr Execution::OrderTargetAction action = std::is_same_v<Report, OrderCancelReject>
-					? Execution::OrderTargetAction::Cancel : Execution::OrderTargetAction::Amend;
-				const Execution::OrderProfile refused = !request.IsEmpty() ? request.OrderProfile : acked.OrderProfile;
-				PublishModifyReject(clientOrderId, action, report.Text.ToString(), seq, refused);
-			}
+			// Cancelled and done; whatever filled before the cancel stays filled.
+			status = Execution::OrderStateStatus::Done;
+			quantityFilled = SignedQuantity(report.CumQty, report.Side);
+			if (OnOrderDone)
+				OnOrderDone(clientOrderId);
 		}
+		else if constexpr (std::is_same_v<Report, ExecutionReportReject>)
+		{
+			status = Execution::OrderStateStatus::Done;
+			if (OnOrderDone)
+				OnOrderDone(clientOrderId);
+			OnOrderRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
+				Execution::OrderRejectedSource::Exchange, orderProfile, {}, report.Text.ToString());
+		}
+		else   // ExecutionReportNew / ExecutionReportModify: now working at the echoed price/size.
+		{
+			if constexpr (std::is_same_v<Report, ExecutionReportModify>)
+				quantityFilled = SignedQuantity(report.CumQty, report.Side);
+			if (OnOrderLive)
+				OnOrderLive(clientOrderId, report.OrderID);
+		}
+
+		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTime, report.OrderID);
+	}
+
+	// Reconcile one refused cancel or replace. The order's state does NOT change — it stays
+	// working exactly as acked, so nothing reaches OnOrderState; only the rejection mirroring
+	// the exact target refused goes back (the report carries no price/size, so the refused
+	// profile is the saved request's, else the still-working acked profile).
+	template <typename Report>
+	void OnOrderReject(const Report& report)
+	{
+		uint64_t clientOrderId = 0;
+		if (!TryParseClientOrderId(report.ClOrdID, clientOrderId))
+			return;
+		const Execution::OrderState acked = LastAcked(clientOrderId);
+		const OrderRequest request = _requests.Take(report.OrderRequestID);
+		const int32_t seq = !request.IsEmpty() ? request.Seq : acked.OrderHeader.Seq;
+		constexpr Execution::OrderTargetAction action = std::is_same_v<Report, OrderCancelReject>
+			? Execution::OrderTargetAction::Cancel : Execution::OrderTargetAction::Amend;
+		RejectModify(clientOrderId, action, report.Text.ToString(), seq,
+			!request.IsEmpty() ? request.OrderProfile : acked.OrderProfile);
 	}
 
 private:
-	// True once the shared order state shows this exact id as a live order (generation
-	// included, so a report against a since-reused slot does not match).
-	bool Exists(uint64_t clientOrderId)
-	{
-		return LastAcked(clientOrderId).OrderHeader.OrderId == clientOrderId;
-	}
-
-	// The tag 37 OrderID a cancel/replace should carry: the exchange's own id once the order
-	// is accepted (it takes precedence at the exchange), or the "absent" null before then, so
-	// the exchange locates the order by its constant client order id instead.
-	uint64_t LocatorOrderId(uint64_t clientOrderId)
-	{
-		constexpr uint64_t OrderIdNull = UINT64_MAX;   // uInt64NULL nullValue for tag 37
-		const uint64_t exchangeOrderId = LastAcked(clientOrderId).ExchangeOrderId;
-		return exchangeOrderId != 0 ? exchangeOrderId : OrderIdNull;
-	}
-
-	// ---- outbound ----
-
-	// Send a new order. The server has already written this order's Seq-0 state, so there is
-	// no slot to claim here — the shared order state is the single record.
-	void SendNew(const Execution::OrderTarget& target)
-	{
-		const uint64_t clientOrderId = target.OrderHeader.OrderId;
-		const SideReq side = target.OrderProfile.Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
-		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
-		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _divider.Step();
-
-		const uint64_t requestId = _gateway->NextOrderRequestId();
-		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
-		NewOrderSingle order = NewLimitOrder(_securityId, side, quantity, priceMantissa,
-			std::string(), _senderId, 0, requestId, _location, !target.OrderHeader.OrderId.IsAlgoOrder());
-		FormatClientOrderId(clientOrderId, order.ClOrdID);
-		if (OnOrderSent)
-			OnOrderSent(clientOrderId, target.OrderProfile.Ticks, static_cast<int32_t>(quantity), side == SideReq::Buy);
-		if (!_gateway->SendNewOrderSingle(order))
-			FailUnsent(clientOrderId);   // the session is down; the exchange never saw this order
-	}
-
-	// Cancel a working order. The order is located by its constant client order id (tag 11),
-	// so a cancel needs no wait for the acknowledgment: even before the create is acked, the
-	// exchange processes this session's messages in order, so the create rests by the time it
-	// reads the cancel. The exchange order id (tag 37) is supplied once known — it takes
-	// precedence — and left absent otherwise, when the client order id does the locating.
-	void SendCancel(const Execution::OrderTarget& target)
-	{
-		const uint64_t clientOrderId = target.OrderHeader.OrderId;
-		if (!Exists(clientOrderId))
-		{
-			RejectUnsendable(target, Execution::OrderRejectedReason::OrderNotFound, "cancel: no such order");
-			return;
-		}
-
-		const SideReq side = LastAcked(clientOrderId).OrderProfile.Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
-		const uint64_t requestId = _gateway->NextOrderRequestId();
-		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
-		OrderCancelRequest cancel = NewCancel(_securityId, side, LocatorOrderId(clientOrderId),
-			std::string(), _senderId, requestId, _location, !target.OrderHeader.OrderId.IsAlgoOrder());
-		FormatClientOrderId(clientOrderId, cancel.ClOrdID);
-		if (!_gateway->SendOrderCancel(cancel))
-			PublishModifyReject(clientOrderId, Execution::OrderTargetAction::Cancel,
-				"session down: cancel not sent", target.OrderHeader.Seq, target.OrderProfile);
-	}
-
-	// Move a working order to a new price/size. Like the cancel, it locates the order by its
-	// constant client order id and so needs no wait for the acknowledgment; the exchange order
-	// id is supplied once known and left absent otherwise.
-	void SendReplace(const Execution::OrderTarget& target)
-	{
-		const uint64_t clientOrderId = target.OrderHeader.OrderId;
-		if (!Exists(clientOrderId))
-		{
-			RejectUnsendable(target, Execution::OrderRejectedReason::OrderNotFound, "replace: no such order");
-			return;
-		}
-
-		const SideReq side = target.OrderProfile.Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
-		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
-		const int64_t priceMantissa = static_cast<int64_t>(target.OrderProfile.Ticks) * _divider.Step();
-
-		const uint64_t requestId = _gateway->NextOrderRequestId();
-		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
-		OrderCancelReplaceRequest replace = NewReplace(_securityId, side, LocatorOrderId(clientOrderId),
-			quantity, priceMantissa, _senderId, requestId, _location, !target.OrderHeader.OrderId.IsAlgoOrder());
-		FormatClientOrderId(clientOrderId, replace.ClOrdID);
-		if (OnOrderSent)
-			OnOrderSent(clientOrderId, target.OrderProfile.Ticks,
-				static_cast<int32_t>(quantity), side == SideReq::Buy);
-		if (!_gateway->SendOrderCancelReplace(replace))
-			PublishModifyReject(clientOrderId, Execution::OrderTargetAction::Amend,
-				"session down: replace not sent", target.OrderHeader.Seq, target.OrderProfile);
-	}
-
-	// ---- publishing ----
+	// ---- server events (named as the HFT library names them) ----
 
 	// One order header for a report on this router's instrument. The client, strategy, and
 	// instrument ids are packed inside the client order id (the order carries them from
@@ -420,7 +371,7 @@ private:
 
 	// Publish one order state — the order's last acked revision, profile, status, and the
 	// exchange order id (the cancel/replace locator, carried on the shared state).
-	void PublishState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status,
+	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status,
 	                  const Execution::OrderProfile& profile, int32_t quantityFilled, Tools::Timestamp exchangeTime,
 	                  uint64_t exchangeOrderId)
 	{
@@ -430,13 +381,13 @@ private:
 		state.OrderStateStatus = status;
 		state.OrderProfile = profile;
 		state.QuantityFilled = quantityFilled;
-		if (OnOrderState)
-			OnOrderState(state);
+		if (OrderState)
+			OrderState(state);
 	}
 
 	// Publish one order rejection — mirroring exactly the order target refused: its header
 	// (revision included, ids packed in the client order id), action, and price/size.
-	void PublishRejected(Execution::OrderHeader header, Execution::OrderTargetAction action,
+	void OnOrderRejected(Execution::OrderHeader header, Execution::OrderTargetAction action,
 	                     Execution::OrderRejectedSource source, const Execution::OrderProfile& profile,
 	                     Tools::Bitset64 reasons, const std::string& text)
 	{
@@ -446,14 +397,14 @@ private:
 		rejected.OrderRejectedSource = source;
 		rejected.OrderProfile = profile;
 		rejected.OrderRejectedReasons = reasons;
-		if (OnOrderRejected)
-			OnOrderRejected(rejected, text);
+		if (OrderRejected)
+			OrderRejected(rejected, text);
 	}
 
 	// A refused cancel or replace (from the exchange or a dead session): the order stays
 	// working as it was. On a refused replace, re-arm the queue tracking at the still-acked
 	// price before publishing the rejection.
-	void PublishModifyReject(uint64_t clientOrderId, Execution::OrderTargetAction action,
+	void RejectModify(uint64_t clientOrderId, Execution::OrderTargetAction action,
 	                         const std::string& text, int32_t seq, const Execution::OrderProfile& refusedProfile)
 	{
 		const Execution::OrderState acked = LastAcked(clientOrderId);
@@ -465,17 +416,7 @@ private:
 			if (OnOrderLive)
 				OnOrderLive(clientOrderId, acked.ExchangeOrderId);
 		}
-		PublishRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refusedProfile, {}, text);
-	}
-
-	// A cancel or replace the router cannot send — the order is unknown to the shared state:
-	// reject the exact target at once so the strategy is never left believing a dropped intent
-	// is working.
-	void RejectUnsendable(const Execution::OrderTarget& target, Execution::OrderRejectedReason reason, const std::string& text)
-	{
-		Tools::Bitset64 reasons{};
-		reasons.Set(static_cast<int32_t>(reason));
-		PublishRejected(target.OrderHeader, target.OrderTargetAction, Execution::OrderRejectedSource::Server, target.OrderProfile, reasons, text);
+		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refusedProfile, {}, text);
 	}
 
 	// An order the exchange never saw (its send died with the connection): disarm the queue
@@ -486,7 +427,7 @@ private:
 		const bool valid = target.OrderHeader.OrderId == clientOrderId;
 		if (OnOrderDone)
 			OnOrderDone(clientOrderId);
-		PublishRejected(valid ? target.OrderHeader : MakeHeader(clientOrderId, 0), Execution::OrderTargetAction::Create,
+		OnOrderRejected(valid ? target.OrderHeader : MakeHeader(clientOrderId, 0), Execution::OrderTargetAction::Create,
 			Execution::OrderRejectedSource::Server, valid ? target.OrderProfile : Execution::OrderProfile{}, {},
 			"session down: order never reached the exchange");
 	}
@@ -514,18 +455,9 @@ private:
 	Execution::OrderProfile ProfileFrom(int64_t priceMantissa, uint32_t orderQty, SideReq side) const
 	{
 		Execution::OrderProfile profile{};
-		profile.Ticks = static_cast<int32_t>(_divider.ToTicks(priceMantissa));
+		profile.Ticks = static_cast<int32_t>(_tickDivision.ToTicks(priceMantissa));
 		profile.Quantity = SignedQuantity(orderQty, side);
 		return profile;
-	}
-
-	// Write the id into an order's text ClOrdID field, via the stack (no allocation).
-	static void FormatClientOrderId(uint64_t clientOrderId, Tools::StringN<20>& clOrdId)
-	{
-		char buffer[24];
-		char* end = std::to_chars(buffer, buffer + sizeof(buffer) - 1, clientOrderId).ptr;
-		*end = '\0';
-		clOrdId.Set(buffer);
 	}
 
 	// Read the id back out of a report's text ClOrdID field, straight from the fixed chars.

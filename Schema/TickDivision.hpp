@@ -18,7 +18,7 @@
 namespace Schema
 {
 
-class TickDivider
+class TickDivision
 {
 	int32_t _shift = 0;         // the step's power-of-two factor (its trailing zero bits)
 	uint64_t _oddInverse = 1;   // modular inverse (mod 2^64) of the step's odd part
@@ -38,8 +38,8 @@ class TickDivider
 	}
 
 public:
-	TickDivider() = default;
-	explicit TickDivider(int64_t step) { Set(step); }
+	TickDivision() = default;
+	explicit TickDivision(int64_t step) { Set(step); }
 
 	// Set the tick step (a nonzero PRICE9 mantissa per one tick) and precompute the divide.
 	void Set(int64_t step)
@@ -51,9 +51,6 @@ public:
 		_oddInverse = ModularInverse(static_cast<uint64_t>(step) >> _shift);
 	}
 
-	// The tick step itself, for the reverse conversion (ticks * step, an exact multiply).
-	int64_t Step() const { return _step; }
-
 	// The tick count of a tick-aligned price mantissa — exact, no divide. Zero when the step
 	// is unset, matching a divide-by-zero guard.
 	int64_t ToTicks(int64_t priceMantissa) const
@@ -62,6 +59,10 @@ public:
 			return 0;
 		return static_cast<int64_t>(static_cast<uint64_t>(priceMantissa >> _shift) * _oddInverse);
 	}
+
+	// The tick-aligned price mantissa of a tick count — the exact reverse of ToTicks, a single
+	// multiply. Zero when the step is unset.
+	int64_t ToPriceMantissa(int32_t ticks) const { return static_cast<int64_t>(ticks) * _step; }
 };
 
 } // namespace Schema
