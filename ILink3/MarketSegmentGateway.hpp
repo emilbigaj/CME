@@ -616,6 +616,15 @@ private:
 		_holdback.clear();
 	}
 
+	// Give up on the rest of the replay: mark nothing more to recover, close the batch, and
+	// release everything that waited behind it.
+	void AbandonRecovery()
+	{
+		_recoverNextFrom = _recoverEnd;
+		_batchEnd = 0;
+		FlushHoldback();
+	}
+
 	// Mirror the sequence counters into the persistent store. Callers advance a counter and
 	// persist BEFORE the message it numbers reaches the wire: the stored value can then only
 	// ever run ahead of what CME saw, and a crash replays as a benign gap (which NotApplied
@@ -672,11 +681,7 @@ private:
 				{
 					std::cout << "Recovery batch granted short of the request; the shortfall stays missed.\n";
 					if (grant->MsgCount == 0)
-					{
-						_recoverNextFrom = _recoverEnd;
-						_batchEnd = 0;
-						FlushHoldback();
-					}
+						AbandonRecovery();
 					else
 						_batchEnd = grantEnd;
 				}
@@ -687,9 +692,7 @@ private:
 				// The recovery request failed — anything missed stays missed; make it loud.
 				std::cout << "CME RetransmitReject (missed messages NOT recovered): "
 				          << message.As<RetransmitReject>()->ToString() << "\n";
-				_recoverNextFrom = _recoverEnd;
-				_batchEnd = 0;
-				FlushHoldback();
+				AbandonRecovery();
 				break;
 			}
 			default:
@@ -721,9 +724,7 @@ private:
 					{
 						std::cout << "Recovery stalled with " << _holdback.size()
 						          << " bytes held back; abandoning the replay to keep the flow alive.\n";
-						_recoverNextFrom = _recoverEnd;
-						_batchEnd = 0;
-						FlushHoldback();
+						AbandonRecovery();
 					}
 				}
 				else

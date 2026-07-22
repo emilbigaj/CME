@@ -155,9 +155,7 @@ public:
 		: _instrumentId(instrumentId),
 		  _securityId(securityId),
 		  _gateway(gateway),
-		  // One server tick = tickSize display units = tickSize/displayFactor raw Globex units;
-		  // times a billion gives the nine-decimal mantissa the wire carries.
-		  _tickDivision(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL),
+		  _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)),
 		  _senderId(senderId),
 		  _location(location)
 	{

@@ -129,21 +129,11 @@ public:
 	static std::string BuildEstablishCanonicalMessage(uint64_t requestTimestamp, uint64_t uuid, const std::string& session, const std::string& firm,
 	                                                  const TradingSystemConfig& tradingSystem, uint32_t nextSeqNo, uint16_t keepAliveInterval)
 	{
-		// Step 1: Reserve room for the longer nine-value string.
-		std::string out;
-		out.reserve(128);
-
-		// Step 2: The same four values Negotiate signs, in the same order...
-		out += std::to_string(requestTimestamp);
-		out += '\n';
-		out += std::to_string(uuid);
-		out += '\n';
-		out += session;
-		out += '\n';
-		out += firm;
+		// Step 1: Start from the four values Negotiate signs, in the same order.
+		std::string out = BuildNegotiateCanonicalMessage(requestTimestamp, uuid, session, firm);
 		out += '\n';
 
-		// Step 3: ...then the trading-system identity and the two session parameters.
+		// Step 2: ...then the trading-system identity and the two session parameters.
 		out += tradingSystem.Name.ToString();
 		out += '\n';
 		out += tradingSystem.Version.ToString();

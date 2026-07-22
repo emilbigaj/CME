@@ -43,28 +43,23 @@ int main(int argc, char** argv)
 	HexRange(p + rootOff, ILink3::PartyDetailsDefinitionRequest::BlockLength, "root block (147)");
 
 	size_t g = rootOff + ILink3::PartyDetailsDefinitionRequest::BlockLength;
-	// NoPartyDetails dimension header {blockLength:u16, numInGroup:u8}
-	uint16_t bl1 = static_cast<uint16_t>(p[g] | (p[g + 1] << 8));
-	uint8_t n1 = p[g + 2];
-	std::printf("\nNoPartyDetails header: blockLength=%u numInGroup=%u\n", bl1, n1);
-	HexRange(p + g, 3, "  dim header");
-	g += 3;
-	for (uint8_t i = 0; i < n1; ++i)
+	// Each repeating group opens with a dimension header {blockLength:u16, numInGroup:u8},
+	// then that many fixed-size entries.
+	auto dumpGroup = [&](const char* name)
 	{
-		HexRange(p + g, bl1, "  entry");
-		g += bl1;
-	}
-
-	uint16_t bl2 = static_cast<uint16_t>(p[g] | (p[g + 1] << 8));
-	uint8_t n2 = p[g + 2];
-	std::printf("\nNoTrdRegPublications header: blockLength=%u numInGroup=%u\n", bl2, n2);
-	HexRange(p + g, 3, "  dim header");
-	g += 3;
-	for (uint8_t i = 0; i < n2; ++i)
-	{
-		HexRange(p + g, bl2, "  entry");
-		g += bl2;
-	}
+		uint16_t blockLength = static_cast<uint16_t>(p[g] | (p[g + 1] << 8));
+		uint8_t count = p[g + 2];
+		std::printf("\n%s header: blockLength=%u numInGroup=%u\n", name, blockLength, count);
+		HexRange(p + g, 3, "  dim header");
+		g += 3;
+		for (uint8_t i = 0; i < count; ++i)
+		{
+			HexRange(p + g, blockLength, "  entry");
+			g += blockLength;
+		}
+	};
+	dumpGroup("NoPartyDetails");
+	dumpGroup("NoTrdRegPublications");
 
 	std::printf("\nParsed end at %zu (framed len %zu)\n", g, len);
 	return 0;

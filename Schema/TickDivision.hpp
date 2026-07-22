@@ -13,6 +13,7 @@
 // a price that is not would give a meaningless result, so it is used only where CME guarantees
 // alignment (book levels, order/report prices, trades — never off-tick statistics entries).
 
+#include <cmath>
 #include <cstdint>
 
 namespace Schema
@@ -40,6 +41,14 @@ class TickDivision
 public:
 	TickDivision() = default;
 	explicit TickDivision(int64_t step) { Set(step); }
+
+	// Build the division for one instrument from its display tick and factor: one server tick is
+	// tickSize display units = tickSize/displayFactor raw Globex units, times a billion for the
+	// nine-decimal mantissa the wire carries.
+	static TickDivision FromDisplayTick(double tickSize, double displayFactor)
+	{
+		return TickDivision(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL);
+	}
 
 	// Set the tick step (a nonzero PRICE9 mantissa per one tick) and precompute the divide.
 	void Set(int64_t step)

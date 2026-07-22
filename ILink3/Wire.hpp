@@ -148,23 +148,38 @@ inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId
 	clOrdId.Set(buffer);
 }
 
-// Build a Limit-order NewOrderSingle with every optional field set to its "not present"
-// value. Getting these sentinels wrong is a classic source of rejects, so they are set once
-// here: a zero would be read as a real price or quantity. Price is in units of ten-to-the
-// minus-nine. The gateway fills SeqNum and SendingTimeEpoch when it sends, so they are left
-// zero here.
+// Set every shared optional order field to its "not present" sentinel — the block a new order
+// and a replace both need, so a zero mistaken for a real price or quantity can only ever go
+// wrong in one place. Both message types carry these ten fields with these types.
+template <typename Order>
+void SetUnusedOptionalFields(Order& order)
+{
+	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
+	constexpr uint32_t QuantityNull = UINT32_MAX;     // optional quantity not present
+	constexpr uint16_t DateNull = 65535;              // optional date not present
+	constexpr uint8_t ByteNull = 255;                 // optional single-byte enum not present
+	order.StopPx.Mantissa = PriceNull;
+	order.MinQty = QuantityNull;
+	order.DisplayQty = QuantityNull;
+	order.ExpireDate = DateNull;
+	order.ExecInst.Value = 0;
+	order.ExecutionMode = static_cast<ExecMode>(0);   // absent -> aggressive default
+	order.LiquidityFlag = static_cast<BooleanNULL>(ByteNull);
+	order.ManagedOrder = static_cast<BooleanNULL>(ByteNull);
+	order.ShortSaleType = static_cast<ShortSaleType>(ByteNull);
+	order.DiscretionPrice.Mantissa = PriceNull;
+}
+
+// Build a Limit-order NewOrderSingle. The optional fields it does not use are set to their
+// "not present" sentinels (a zero would be read as a real price or quantity — a classic source
+// of rejects). Price is in units of ten-to-the minus-nine. The gateway fills SeqNum and
+// SendingTimeEpoch when it sends, so they are left zero here.
 inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa,
                                     uint64_t clientOrderId, const std::string& senderId,
                                     uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location,
                                     bool manual = false)
 {
-	// Step 1: The "absent" values for the optional fields.
-	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
-	constexpr uint32_t QuantityNull = UINT32_MAX;     // optional quantity not present
-	constexpr uint16_t DateNull = 65535;              // optional date not present
-	constexpr uint8_t ByteNull = 255;                 // optional single-byte enum not present
-
-	// Step 2: The order the strategy actually wants.
+	// Step 1: The order the strategy actually wants.
 	NewOrderSingle order{};
 	order.Price.Mantissa = priceMantissa;
 	order.OrderQty = quantity;
@@ -179,18 +194,9 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 	order.TimeInForce = TimeInForce::Day;
 	order.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 
-	// Step 3: Everything optional we are not using, set to "not present".
-	order.StopPx.Mantissa = PriceNull;
-	order.MinQty = QuantityNull;
-	order.DisplayQty = QuantityNull;
-	order.ExpireDate = DateNull;
-	order.ExecInst.Value = 0;
-	order.ExecutionMode = static_cast<ExecMode>(0);           // absent -> aggressive default
-	order.LiquidityFlag = static_cast<BooleanNULL>(ByteNull);
-	order.ManagedOrder = static_cast<BooleanNULL>(ByteNull);
-	order.ShortSaleType = static_cast<ShortSaleType>(ByteNull);
-	order.DiscretionPrice.Mantissa = PriceNull;
-	order.ReservationPrice.Mantissa = PriceNull;
+	// Step 2: Everything optional we are not using, set to "not present".
+	SetUnusedOptionalFields(order);
+	order.ReservationPrice.Mantissa = INT64_MAX;   // the report echoes it; the request leaves it absent
 	return order;
 }
 
@@ -224,13 +230,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
                                             uint64_t clientOrderId, const std::string& senderId,
                                             uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
-	// Step 1: The "absent" values for the optional fields.
-	constexpr int64_t PriceNull = INT64_MAX;
-	constexpr uint32_t QuantityNull = UINT32_MAX;
-	constexpr uint16_t DateNull = 65535;
-	constexpr uint8_t ByteNull = 255;
-
-	// Step 2: The new price and size, referencing the working order.
+	// Step 1: The new price and size, referencing the working order.
 	OrderCancelReplaceRequest replace{};
 	replace.Price.Mantissa = priceMantissa;
 	replace.OrderQty = quantity;
@@ -246,17 +246,8 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	replace.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	replace.OFMOverride = OFMOverrideReq::Disabled;   // keep the order's queue position when possible
 
-	// Step 3: Everything optional we are not using, set to "not present".
-	replace.StopPx.Mantissa = PriceNull;
-	replace.MinQty = QuantityNull;
-	replace.DisplayQty = QuantityNull;
-	replace.ExpireDate = DateNull;
-	replace.ExecInst.Value = 0;
-	replace.ExecutionMode = static_cast<ExecMode>(0);
-	replace.LiquidityFlag = static_cast<BooleanNULL>(ByteNull);
-	replace.ManagedOrder = static_cast<BooleanNULL>(ByteNull);
-	replace.ShortSaleType = static_cast<ShortSaleType>(ByteNull);
-	replace.DiscretionPrice.Mantissa = PriceNull;
+	// Step 2: Everything optional we are not using, set to "not present".
+	SetUnusedOptionalFields(replace);
 	return replace;
 }
 

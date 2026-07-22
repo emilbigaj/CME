@@ -119,7 +119,7 @@ public:
 		Instrument instrument;
 		instrument.SecurityID = securityId;
 		instrument.InstrumentId = instrumentId;
-		instrument.TickDivider.Set(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL);
+		instrument.TickDivider = Schema::TickDivision::FromDisplayTick(tickSize, displayFactor);
 		_instruments.push_back(instrument);
 		++_staleCount;   // stale until its first snapshot
 		_pending.push_back(Pending{});
@@ -152,7 +152,9 @@ public:
 		_lastPacketSeqNum = sequenceNumber;
 		const Tools::Timestamp sendingTimestamp(static_cast<int64_t>(walker.Header().SendingTime));
 
-		// Step 2: Walk the messages. Any message kind can carry the end-of-event flag.
+		// Step 2: Walk the messages. Any message kind can carry the end-of-event flag, which
+		// flushes the changed books and settles the queue tracker for the event just closed.
+		auto endEvent = [&] { Flush(sendingTimestamp, nicTimestamp); Queue.OnEndOfEvent(); };
 		MessageView message;
 		while (walker.TryNext(message))
 		{
@@ -168,10 +170,7 @@ public:
 					if (Queue.HasOrders())
 						FeedOrderEntries(groups, entries);
 					if (book.MatchEventIndicator.EndOfEvent())
-					{
-						Flush(sendingTimestamp, nicTimestamp);
-						Queue.OnEndOfEvent();
-					}
+						endEvent();
 					break;
 				}
 				case MDIncrementalRefreshOrderBook::TemplateId:
@@ -180,10 +179,7 @@ public:
 					if (Queue.HasOrders())
 						FeedStandaloneOrderEntries(orderBook);
 					if (orderBook.MatchEventIndicator.EndOfEvent())
-					{
-						Flush(sendingTimestamp, nicTimestamp);
-						Queue.OnEndOfEvent();
-					}
+						endEvent();
 					break;
 				}
 				case MDIncrementalRefreshTradeSummary::TemplateId:
@@ -192,10 +188,7 @@ public:
 					for (const MDIncrementalRefreshTradeSummary_NoMDEntries& entry : MDIncrementalRefreshTradeSummaryGroups::Of(summary).NoMDEntries())
 						PublishTrade(entry, summary.TransactTime, sendingTimestamp, nicTimestamp);
 					if (summary.MatchEventIndicator.EndOfEvent())
-					{
-						Flush(sendingTimestamp, nicTimestamp);
-						Queue.OnEndOfEvent();
-					}
+						endEvent();
 					break;
 				}
 				case ChannelReset::TemplateId:
@@ -417,27 +410,11 @@ private:
 			}
 		}
 
-		// Step 4: Lay the tick out: header, then bids, then asks directly after them.
-		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
-		tick.TickHeader = Data::TickHeader
-		{
-			.TickType = Data::TickType::MarketByPriceUpdate,
-			.InstrumentId = instrument.InstrumentId,
-			.ExchangeTimestamp = sendingTimestamp,
-			.SendingTimestamp = sendingTimestamp,
-			.NicTimestamp = nicTimestamp,
-		};
-		tick.BidsCount = bidsCount;
-		tick.AsksCount = asksCount;
-		std::memcpy(Data::MarketByPrice::GetBidsPtr(&tick), bidLevels, sizeof(Data::Level) * static_cast<size_t>(bidsCount));
-		std::memcpy(Data::MarketByPrice::GetAsksPtr(&tick), askLevels, sizeof(Data::Level) * static_cast<size_t>(asksCount));
+		// Step 4: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing).
+		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp,
+		         bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
 
-		// Step 5: Publish, drop any half-gathered stale event, and sync at the snapshot's anchor.
-		if (OnMarketByPrice && tick.BidsCount + tick.AsksCount > 0)
-		{
-			std::span<uint8_t> span(_tickBuffer, static_cast<size_t>(tick.SizeOf()));
-			OnMarketByPrice(tick, span);
-		}
+		// Step 5: Drop any half-gathered stale event, and sync at the snapshot's anchor.
 		Pending& pending = _pending[static_cast<size_t>(slot)];
 		pending.BidsCount = 0;
 		pending.AsksCount = 0;
@@ -447,36 +424,47 @@ private:
 		++SnapshotResyncs;
 	}
 
+	// Lay one market-by-price tick out in the shared buffer — header, then bids, then asks
+	// directly after them — and hand it to the owner. Every publish site funnels through here.
+	// `allowEmpty` publishes a zero-level tick (a dirty slot that still closes an event); the
+	// snapshot and reset paths pass false, so an all-removed book publishes nothing.
+	void EmitTick(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp,
+	              Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount,
+	              const Data::Level* asks, int32_t asksCount, bool allowEmpty)
+	{
+		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
+		tick.TickHeader = Data::TickHeader
+		{
+			.TickType = Data::TickType::MarketByPriceUpdate,
+			.InstrumentId = instrumentId,
+			.ExchangeTimestamp = exchangeTimestamp,
+			.SendingTimestamp = sendingTimestamp,
+			.NicTimestamp = nicTimestamp,
+		};
+		tick.BidsCount = bidsCount;
+		tick.AsksCount = asksCount;
+		std::memcpy(Data::MarketByPrice::GetBidsPtr(&tick), bids, sizeof(Data::Level) * static_cast<size_t>(bidsCount));
+		std::memcpy(Data::MarketByPrice::GetAsksPtr(&tick), asks, sizeof(Data::Level) * static_cast<size_t>(asksCount));
+		if (OnMarketByPrice && (allowEmpty || bidsCount + asksCount > 0))
+			OnMarketByPrice(tick, std::span<uint8_t>(_tickBuffer, static_cast<size_t>(tick.SizeOf())));
+	}
+
 	// Publish removals for everything an instrument's book currently holds (a channel reset).
 	void EmitRemovalsOnly(int32_t slot, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		if (!ReadSide)
 			return;
-		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
-		tick.TickHeader = Data::TickHeader
-		{
-			.TickType = Data::TickType::MarketByPriceUpdate,
-			.InstrumentId = instrument.InstrumentId,
-			.ExchangeTimestamp = sendingTimestamp,
-			.SendingTimestamp = sendingTimestamp,
-			.NicTimestamp = nicTimestamp,
-		};
 		Data::Level current[MaxTickLevels];
 		Data::Level askRemovals[MaxTickLevels];
-		tick.BidsCount = ReadSide(instrument.InstrumentId, true, current, MaxTickLevels);
-		for (int32_t i = 0; i < tick.BidsCount; ++i)
+		const int32_t bidsCount = ReadSide(instrument.InstrumentId, true, current, MaxTickLevels);
+		for (int32_t i = 0; i < bidsCount; ++i)
 			current[i].Quantity = 0;
-		std::memcpy(Data::MarketByPrice::GetBidsPtr(&tick), current, sizeof(Data::Level) * static_cast<size_t>(tick.BidsCount));
-		tick.AsksCount = ReadSide(instrument.InstrumentId, false, askRemovals, MaxTickLevels);
-		for (int32_t i = 0; i < tick.AsksCount; ++i)
+		const int32_t asksCount = ReadSide(instrument.InstrumentId, false, askRemovals, MaxTickLevels);
+		for (int32_t i = 0; i < asksCount; ++i)
 			askRemovals[i].Quantity = 0;
-		std::memcpy(Data::MarketByPrice::GetAsksPtr(&tick), askRemovals, sizeof(Data::Level) * static_cast<size_t>(tick.AsksCount));
-		if (OnMarketByPrice && tick.BidsCount + tick.AsksCount > 0)
-		{
-			std::span<uint8_t> span(_tickBuffer, static_cast<size_t>(tick.SizeOf()));
-			OnMarketByPrice(tick, span);
-		}
+		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp,
+		         current, bidsCount, askRemovals, asksCount, /*allowEmpty*/ false);
 		instrument.LastRptSeq = 0;
 	}
 
@@ -488,25 +476,13 @@ private:
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			Pending& pending = _pending[static_cast<size_t>(slot)];
 
-			// Step 1: Assemble the update tick: header, then the gathered levels.
-			Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
-			tick.TickHeader = Data::TickHeader
-			{
-				.TickType = Data::TickType::MarketByPriceUpdate,
-				.InstrumentId = instrument.InstrumentId,
-				.ExchangeTimestamp = Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)),
-				.SendingTimestamp = sendingTimestamp,
-				.NicTimestamp = nicTimestamp,
-			};
-			tick.BidsCount = pending.BidsCount;
-			tick.AsksCount = pending.AsksCount;
-			std::span<uint8_t> span(_tickBuffer, static_cast<size_t>(tick.SizeOf()));
-			std::memcpy(Data::MarketByPrice::GetBidsPtr(&tick), pending.Bids, sizeof(Data::Level) * static_cast<size_t>(pending.BidsCount));
-			std::memcpy(Data::MarketByPrice::GetAsksPtr(&tick), pending.Asks, sizeof(Data::Level) * static_cast<size_t>(pending.AsksCount));
+			// Step 1: Assemble and publish the update tick — even an all-zero-level one, since a
+			// dirty slot with no levels still closes the event for the owner.
+			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)),
+			         sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
+			         /*allowEmpty*/ true);
 
-			// Step 2: Hand it to the owner and reset the slot for the next event.
-			if (OnMarketByPrice)
-				OnMarketByPrice(tick, span);
+			// Step 2: Reset the slot for the next event.
 			pending.BidsCount = 0;
 			pending.AsksCount = 0;
 			pending.Dirty = false;
