@@ -142,7 +142,8 @@ inline size_t EncodeEstablish(const ILink3Config& config, uint64_t uuid, uint64_
 // zero here.
 inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa,
                                     const std::string& clOrdId, const std::string& senderId,
-                                    uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location)
+                                    uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location,
+                                    bool manual = false)
 {
 	// Step 1: The "absent" values for the optional fields.
 	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
@@ -163,7 +164,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 	order.Location = location;
 	order.OrdType = OrderTypeReq::Limit;
 	order.TimeInForce = TimeInForce::Day;
-	order.ManualOrderIndicator = ManualOrdIndReq::Automated;
+	order.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 
 	// Step 3: Everything optional we are not using, set to "not present".
 	order.StopPx.Mantissa = PriceNull;
@@ -185,12 +186,13 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 // gateway fills SeqNum and SendingTimeEpoch when it sends.
 inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
                                     const std::string& clOrdId, const std::string& senderId,
-                                    uint64_t orderRequestId, const std::string& location)
+                                    uint64_t orderRequestId, const std::string& location,
+                                    bool manual = false)
 {
 	OrderCancelRequest cancel{};
 	cancel.OrderID = exchangeOrderId;
 	cancel.PartyDetailsListReqID = 0;                       // references an existing order; no parties
-	cancel.ManualOrderIndicator = ManualOrdIndReq::Automated;
+	cancel.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	cancel.SenderID = senderId;
 	cancel.ClOrdID = clOrdId;
 	cancel.OrderRequestID = orderRequestId;
@@ -207,7 +209,7 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
                                             uint32_t quantity, int64_t priceMantissa,
                                             const std::string& senderId, uint64_t orderRequestId,
-                                            const std::string& location)
+                                            const std::string& location, bool manual = false)
 {
 	// Step 1: The "absent" values for the optional fields.
 	constexpr int64_t PriceNull = INT64_MAX;
@@ -227,7 +229,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	replace.Location = location;
 	replace.OrdType = OrderTypeReq::Limit;
 	replace.TimeInForce = TimeInForce::Day;
-	replace.ManualOrderIndicator = ManualOrdIndReq::Automated;
+	replace.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	replace.OFMOverride = OFMOverrideReq::Disabled;   // keep the order's queue position when possible
 
 	// Step 3: Everything optional we are not using, set to "not present".

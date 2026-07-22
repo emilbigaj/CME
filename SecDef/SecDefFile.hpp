@@ -257,7 +257,7 @@ private:
 		const double tickSize = p.MinPriceIncrement * p.DisplayFactor;
 		header.TickSize = tickSize;
 		header.InverseTickSize = tickSize > 0.0 ? 1.0 / tickSize : 0.0;
-		header.IsInSession = true;
+		// Trading status starts Unknown (the zero-initialized default); the live feed sets it.
 	}
 
 	// Copy the exchange ids and today's price band (scaled to conventional prices) onto a record.

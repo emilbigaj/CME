@@ -388,7 +388,7 @@ private:
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
 		NewOrderSingle order = NewLimitOrder(_securityId, side, quantity, priceMantissa,
-			std::string(), _senderId, 0, requestId, _location);
+			std::string(), _senderId, 0, requestId, _location, !target.OrderHeader.IsAlgoOrder());
 		FormatClientOrderId(clientOrderId, order.ClOrdID);
 		*record = Record{clientOrderId, 0};
 		if (OnOrderSent)
@@ -419,7 +419,7 @@ private:
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
 		OrderCancelRequest cancel = NewCancel(_securityId, side, record->ExchangeOrderId,
-			std::string(), _senderId, requestId, _location);
+			std::string(), _senderId, requestId, _location, !target.OrderHeader.IsAlgoOrder());
 		FormatClientOrderId(target.OrderHeader.ClientOrderId, cancel.ClOrdID);
 		if (!_gateway->SendOrderCancel(cancel))
 			PublishModifyReject(target.OrderHeader.ClientOrderId, record,
@@ -453,7 +453,7 @@ private:
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
 		OrderCancelReplaceRequest replace = NewReplace(_securityId, side, record->ExchangeOrderId,
-			quantity, priceMantissa, _senderId, requestId, _location);
+			quantity, priceMantissa, _senderId, requestId, _location, !target.OrderHeader.IsAlgoOrder());
 		FormatClientOrderId(target.OrderHeader.ClientOrderId, replace.ClOrdID);
 		if (OnOrderSent)
 			OnOrderSent(target.OrderHeader.ClientOrderId, target.OrderProfile.Ticks,
