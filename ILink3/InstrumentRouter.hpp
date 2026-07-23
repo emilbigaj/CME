@@ -69,9 +69,9 @@ template <typename Gateway> class BasicInstrumentRouter
 
 	public:
 		// Remember what `orderRequestId` asked for; always claims the next slot.
-		void Push(uint64_t orderRequestId, int32_t seq, Execution::OrderProfile profile)
+		void Push(uint64_t orderRequestId, int32_t seq, Execution::OrderProfile orderProfile)
 		{
-			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{orderRequestId, seq, profile};
+			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{orderRequestId, seq, orderProfile};
 			++_writeIndex;
 		}
 
@@ -106,9 +106,9 @@ template <typename Gateway> class BasicInstrumentRouter
 	{
 		if (ReadOrderState)
 		{
-			Execution::OrderState state = ReadOrderState(clientOrderId);
-			if (state.OrderHeader.OrderId == clientOrderId)
-				return state;
+			Execution::OrderState orderState = ReadOrderState(clientOrderId);
+			if (orderState.OrderHeader.OrderId == clientOrderId)
+				return orderState;
 		}
 		return Execution::OrderState{};
 	}
@@ -139,10 +139,10 @@ public:
 
 	// Route one order intent to CME — one body for create, amend, and cancel. A cancel or replace
 	// locates the order by its constant client order id (tag 11), so it needs no create ack.
-	void OnOrderTarget(const Execution::OrderTarget& target)
+	void OnOrderTarget(const Execution::OrderTarget& orderTarget)
 	{
-		const Execution::OrderTargetAction action = target.OrderTargetAction;
-		const uint64_t clientOrderId = target.OrderHeader.OrderId;
+		const Execution::OrderTargetAction action = orderTarget.OrderTargetAction;
+		const uint64_t clientOrderId = orderTarget.OrderHeader.OrderId;
 		const Execution::OrderState acked = LastAcked(clientOrderId);
 
 		// Step 1: The shared wire ingredients. The risk layer already rejected a cancel/replace
@@ -150,15 +150,15 @@ public:
 		// side is the resting order's, and tag 37 is null until the exchange's id is known.
 		const bool isCreate = action == Execution::OrderTargetAction::Create;
 		const bool isCancel = action == Execution::OrderTargetAction::Cancel;
-		const SideReq side = (isCancel ? acked.OrderProfile : target.OrderProfile).Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
-		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
-		const int64_t priceMantissa = _tickDivision.ToPriceMantissa(target.OrderProfile.Ticks);
+		const SideReq side = (isCancel ? acked.OrderProfile : orderTarget.OrderProfile).Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
+		const uint32_t quantity = static_cast<uint32_t>(std::abs(orderTarget.OrderProfile.Quantity));
+		const int64_t priceMantissa = _tickDivision.ToPriceMantissa(orderTarget.OrderProfile.Ticks);
 		const uint64_t exchangeOrderId = acked.ExchangeOrderId != 0 ? acked.ExchangeOrderId : UINT64_MAX;
-		const bool isAlgoOrder = target.OrderHeader.OrderId.IsAlgoOrder();
+		const bool isAlgoOrder = orderTarget.OrderHeader.OrderId.IsAlgoOrder();
 		const uint64_t orderRequestId = _gateway->NextOrderRequestId();
-		_requests.Push(orderRequestId, target.OrderHeader.Seq, target.OrderProfile);
+		_requests.Push(orderRequestId, orderTarget.OrderHeader.Seq, orderTarget.OrderProfile);
 		if (!isCancel)
-			QueueSent(clientOrderId, target.OrderProfile);
+			QueueSent(clientOrderId, orderTarget.OrderProfile);
 
 		// Step 2: Build and send this action's wire message.
 		bool sent = false;
@@ -177,7 +177,7 @@ public:
 				QueueDone(clientOrderId);
 			else
 				RearmQueue(clientOrderId, action, acked.OrderProfile, acked.ExchangeOrderId);
-			OnOrderRejected(target.OrderHeader, action, Execution::OrderRejectedSource::Server, target.OrderProfile, {}, "session down: request never reached the exchange");
+			OnOrderRejected(orderTarget.OrderHeader, action, Execution::OrderRejectedSource::Server, orderTarget.OrderProfile, {}, "session down: request never reached the exchange");
 		}
 	}
 
@@ -222,12 +222,13 @@ public:
 
 	// Reconcile one state-changing report (accept, replace, cancel, trade, or a refused create)
 	// into the single OnOrderState at the tail; a trade also emits the fill, a reject the rejection.
-	template <typename Report> void OnOrderChanged(const Report& report)
+	template <typename Report> 
+	void OnOrderChanged(const Report& report)
 	{
 		uint64_t clientOrderId = 0;
 		if (!TryParseClientOrderId(report.ClOrdID, clientOrderId))
 			return;
-		const Tools::Timestamp exchangeTime(static_cast<int64_t>(report.TransactTime));
+		const Tools::Timestamp exchangeTimestamp(static_cast<int64_t>(report.TransactTime));
 
 		OrderRequest request{};
 		if constexpr (!std::is_same_v<Report, ExecutionReportTradeOutright>)   // a trade answers no request
@@ -243,7 +244,7 @@ public:
 		{
 			// The execution itself, priced at the trade (tag 31/32), not at the order.
 			Execution::Fill fill{};
-			fill.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTime);
+			fill.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTimestamp);
 			fill.FillType = report.AggressorIndicator == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
 			fill.FillId = report.SideTradeID;   // the exchange's unique per-trade id (tag 1506)
 			fill.OrderProfile = ProfileFrom(report.LastPx.Mantissa, report.LastQty, report.Side);
@@ -278,12 +279,13 @@ public:
 			QueueLive(clientOrderId, report.OrderID);
 		}
 
-		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTime, report.OrderID);
+		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
 	}
 
 	// Reconcile one refused cancel or replace: the order stays working, so only the rejection
 	// (mirroring the refused target) goes back — no OrderState.
-	template <typename Report> void OnOrderChangeRejected(const Report& report)
+	template <typename Report>
+	void OnOrderChangeRejected(const Report& report)
 	{
 		uint64_t clientOrderId = 0;
 		if (!TryParseClientOrderId(report.ClOrdID, clientOrderId))
@@ -303,48 +305,48 @@ private:
 	// ---- server events (named as the HFT library names them) ----
 
 	// One order header for a report; the client/strategy/instrument ids are packed in the client order id.
-	Execution::OrderHeader MakeHeader(uint64_t clientOrderId, int32_t seq, Tools::Timestamp exchangeTime = Tools::Timestamp(0)) const
+	Execution::OrderHeader MakeHeader(uint64_t clientOrderId, int32_t seq, Tools::Timestamp exchangeTimestamp = Tools::Timestamp(0)) const
 	{
 		Execution::OrderHeader header{};
 		header.OrderId = clientOrderId;
 		header.Seq = seq;
-		header.ExchangeTimestamp = exchangeTime;
+		header.ExchangeTimestamp = exchangeTimestamp;
 		return header;
 	}
 
 	// Publish one order state — revision, profile, status, and the exchange order id locator.
-	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, const Execution::OrderProfile& profile, int32_t quantityFilled, Tools::Timestamp exchangeTime, uint64_t exchangeOrderId)
+	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId)
 	{
-		Execution::OrderState state{};
-		state.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTime);
-		state.ExchangeOrderId = exchangeOrderId;
-		state.OrderStateStatus = status;
-		state.OrderProfile = profile;
-		state.QuantityFilled = quantityFilled;
+		Execution::OrderState orderState{};
+		orderState.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTimestamp);
+		orderState.ExchangeOrderId = exchangeOrderId;
+		orderState.OrderStateStatus = status;
+		orderState.OrderProfile = orderProfile;
+		orderState.QuantityFilled = quantityFilled;
 		if (OrderState)
-			OrderState(state);
+			OrderState(orderState);
 	}
 
 	// Publish one order rejection, mirroring the refused target's header, action, and price/size.
-	void OnOrderRejected(Execution::OrderHeader header, Execution::OrderTargetAction action, Execution::OrderRejectedSource source, const Execution::OrderProfile& profile, Tools::Bitset64 reasons, const std::string& text)
+	void OnOrderRejected(Execution::OrderHeader header, Execution::OrderTargetAction action, Execution::OrderRejectedSource source, const Execution::OrderProfile& orderProfile, Tools::Bitset64 reasons, const std::string& text)
 	{
-		Execution::OrderRejected rejected{};
-		rejected.OrderHeader = header;
-		rejected.OrderTargetAction = action;
-		rejected.OrderRejectedSource = source;
-		rejected.OrderProfile = profile;
-		rejected.OrderRejectedReasons = reasons;
+		Execution::OrderRejected orderRejected{};
+		orderRejected.OrderHeader = header;
+		orderRejected.OrderTargetAction = action;
+		orderRejected.OrderRejectedSource = source;
+		orderRejected.OrderProfile = orderProfile;
+		orderRejected.OrderRejectedReasons = reasons;
 		if (OrderRejected)
-			OrderRejected(rejected, text);
+			OrderRejected(orderRejected, text);
 	}
 
 	// ---- queue tracking (each call guards its optional callback, so the sites do not) ----
 
 	// The order, or its new resting price, went to the wire: pre-arm the tracker at that price.
-	void QueueSent(uint64_t clientOrderId, const Execution::OrderProfile& profile)
+	void QueueSent(uint64_t clientOrderId, const Execution::OrderProfile& orderProfile)
 	{
 		if (OnOrderSent)
-			OnOrderSent(clientOrderId, profile.Ticks, std::abs(profile.Quantity), profile.Sign() >= 0);
+			OnOrderSent(clientOrderId, orderProfile.Ticks, std::abs(orderProfile.Quantity), orderProfile.Sign() >= 0);
 	}
 
 	// The exchange named the order: arm the tracker with its exchange order id.
@@ -398,10 +400,10 @@ private:
 	// Rebuild the server's tick/lot view of an order from an execution report's price and size.
 	Execution::OrderProfile ProfileFrom(int64_t priceMantissa, uint32_t orderQty, SideReq side) const
 	{
-		Execution::OrderProfile profile{};
-		profile.Ticks = static_cast<int32_t>(_tickDivision.ToTicks(priceMantissa));
-		profile.Quantity = SignedQuantity(orderQty, side);
-		return profile;
+		Execution::OrderProfile orderProfile{};
+		orderProfile.Ticks = static_cast<int32_t>(_tickDivision.ToTicks(priceMantissa));
+		orderProfile.Quantity = SignedQuantity(orderQty, side);
+		return orderProfile;
 	}
 
 	// Read the id back out of a report's text ClOrdID field, straight from the fixed chars.

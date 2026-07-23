@@ -126,13 +126,13 @@ public:
 		};
 
 		// Step 3: Route a strategy's order target (already risk-checked by the server) to the instrument's router.
-		_server.OrderTarget = [this](const Execution::OrderTarget& target)
+		_server.OrderTarget = [this](const Execution::OrderTarget& orderTarget)
 		{
-			RouterType* router = _routers[static_cast<size_t>(target.OrderHeader.OrderId.InstrumentId())].get();
+			RouterType* router = _routers[static_cast<size_t>(orderTarget.OrderHeader.OrderId.InstrumentId())].get();
 			if (router != nullptr)
-				router->OnOrderTarget(target);
+				router->OnOrderTarget(orderTarget);
 			else
-				std::cout << "CmeServer: no router for instrument " << target.OrderHeader.OrderId.InstrumentId()
+				std::cout << "CmeServer: no router for instrument " << orderTarget.OrderHeader.OrderId.InstrumentId()
 				          << " (its segment is not served)\n";
 		};
 
@@ -405,9 +405,9 @@ private:
 		// Step 3: The order router, its events flowing back into the server.
 		const double tickSize = loaded.Header.AsInstrumentHeader().TickSize;
 		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID, segment->Gateway.get(), tickSize, loaded.DisplayFactor, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
-		router->OrderState = [this](const Execution::OrderState& state)
+		router->OrderState = [this](const Execution::OrderState& orderState)
 		{
-			Execution::OrderState copy = state;
+			Execution::OrderState copy = orderState;
 			_server.OnOrderState(copy);
 		};
 		router->OnFill = [this](const Execution::Fill& fill)
@@ -415,9 +415,9 @@ private:
 			Execution::Fill copy = fill;
 			_server.OnFill(copy);
 		};
-		router->OrderRejected = [this](const Execution::OrderRejected& rejected, const std::string& text)
+		router->OrderRejected = [this](const Execution::OrderRejected& orderRejected, const std::string& text)
 		{
-			Execution::OrderRejected copy = rejected;
+			Execution::OrderRejected copy = orderRejected;
 			_server.OnOrderRejected(copy, text);
 		};
 		// The last acked state, for attributing fills — durable across router restarts.
@@ -560,19 +560,19 @@ private:
 		int32_t swept = 0;
 		for (int32_t index = 0; index < capacity; ++index)
 		{
-			const Execution::OrderState state = _server.Context().GetOrderState(index).GetReadonlyRef();
-			if (state.OrderStateStatus != Execution::OrderStateStatus::Active
-			 || state.ExchangeOrderId != 0 || state.OrderHeader.OrderId == uint64_t{0})
+			const Execution::OrderState orderState = _server.Context().GetOrderState(index).GetReadonlyRef();
+			if (orderState.OrderStateStatus != Execution::OrderStateStatus::Active
+			 || orderState.ExchangeOrderId != 0 || orderState.OrderHeader.OrderId == uint64_t{0})
 				continue;
-			const int32_t instrumentId = state.OrderHeader.OrderId.InstrumentId();
+			const int32_t instrumentId = orderState.OrderHeader.OrderId.InstrumentId();
 			if (static_cast<size_t>(instrumentId) >= _routers.size() || _routers[static_cast<size_t>(instrumentId)] == nullptr || _routers[static_cast<size_t>(instrumentId)]->GatewayUsed() != segment.Gateway.get())
 				continue;
-			Execution::OrderRejected rejected{};
-			rejected.OrderHeader = state.OrderHeader;
-			rejected.OrderTargetAction = Execution::OrderTargetAction::Create;
-			rejected.OrderRejectedSource = Execution::OrderRejectedSource::Server;
-			rejected.OrderProfile = state.OrderProfile;
-			_server.OnOrderRejected(rejected, "session down: order never reached the exchange");
+			Execution::OrderRejected orderRejected{};
+			orderRejected.OrderHeader = orderState.OrderHeader;
+			orderRejected.OrderTargetAction = Execution::OrderTargetAction::Create;
+			orderRejected.OrderRejectedSource = Execution::OrderRejectedSource::Server;
+			orderRejected.OrderProfile = orderState.OrderProfile;
+			_server.OnOrderRejected(orderRejected, "session down: order never reached the exchange");
 			++swept;
 		}
 		if (swept > 0)

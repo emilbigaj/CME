@@ -40,9 +40,9 @@ template <typename ServerType> static int Run(const Server::CmeServerConfig& con
 	{
 		alertManager.OnException(error);
 	};
-	server.Server().OrderRejected = [&alertManager](const Execution::OrderRejected& rejected, const std::string& message)
+	server.Server().OrderRejected = [&alertManager](const Execution::OrderRejected& orderRejected, const std::string& message)
 	{
-		alertManager.OnOrderRejected(rejected, message);
+		alertManager.OnOrderRejected(orderRejected, message);
 	};
 
 	// Step 3: Open the order sessions, join the market-data feeds, start the pinned per-segment threads.

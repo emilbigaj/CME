@@ -222,7 +222,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 }
 
 // Build a framed PartyDetailsDefinitionRequest(518): registers the trading parties under `partyDetailsListReqId`, which every order references; the caller supplies the sequence number and send time.
-inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& parties, uint64_t partyDetailsListReqId, uint32_t seqNo, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
+inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& parties, uint64_t partyDetailsListReqId, uint32_t seqNum, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
 {
 	// Step 1: Fill the root block. Optional fields we are not using get their null values.
 	constexpr uint64_t UInt64Null = UINT64_MAX;
@@ -230,7 +230,7 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	root.PartyDetailsListReqID = partyDetailsListReqId;
 	root.SendingTimeEpoch = sendingTimeEpoch;
 	root.ListUpdateAction = ListUpdAct::Add;
-	root.SeqNum = seqNo;
+	root.SeqNum = seqNum;
 
 	//Information required to accept and match the order on the central limit order book 
 	root.SelfMatchPreventionID = parties.SelfMatchPreventionID;

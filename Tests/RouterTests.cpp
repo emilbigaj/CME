@@ -64,15 +64,15 @@ int main(int argc, char** argv)
 		{
 			return lastState.OrderHeader.OrderId == clientOrderId ? lastState : Execution::OrderState{};
 		};
-		router.OrderState = [&](const Execution::OrderState& state)
+		router.OrderState = [&](const Execution::OrderState& orderState)
 		{
-			lastState = state;
-			std::cout << "\n-> OrderState: " << state.ToString() << "\n";
-			isResting = state.OrderStateStatus == Execution::OrderStateStatus::Active;
+			lastState = orderState;
+			std::cout << "\n-> OrderState: " << orderState.ToString() << "\n";
+			isResting = orderState.OrderStateStatus == Execution::OrderStateStatus::Active;
 		};
-		router.OrderRejected = [](const Execution::OrderRejected& rejected, const std::string& text)
+		router.OrderRejected = [](const Execution::OrderRejected& orderRejected, const std::string& text)
 		{
-			std::cout << "\n-> OrderRejected (" << text << "): " << rejected.ToString() << "\n";
+			std::cout << "\n-> OrderRejected (" << text << "): " << orderRejected.ToString() << "\n";
 		};
 
 		// Step 4: Feed every execution report the gateway hands back into the router.
@@ -91,19 +91,19 @@ int main(int argc, char** argv)
 		}
 
 		// Step 6: Hand the router a create intent (buy 1 lot at the resting tick).
-		Execution::OrderTarget target{};
-		target.OrderTargetAction = Execution::OrderTargetAction::Create;
-		target.OrderTargetStatus = Execution::OrderStateStatus::Active;
+		Execution::OrderTarget orderTarget{};
+		orderTarget.OrderTargetAction = Execution::OrderTargetAction::Create;
+		orderTarget.OrderTargetStatus = Execution::OrderStateStatus::Active;
 		// A unique id per run (the exchange rejects a duplicate client order id within a session or day).
 		Execution::OrderId clientOrderId{};
 		clientOrderId.Generation(static_cast<uint32_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch));
 		clientOrderId.InstrumentId(0);
-		target.OrderHeader.OrderId = clientOrderId;
-		target.OrderHeader.Seq = 0;
-		target.OrderProfile.Ticks = ticks;
-		target.OrderProfile.Quantity = 1;   // positive quantity = buy
+		orderTarget.OrderHeader.OrderId = clientOrderId;
+		orderTarget.OrderHeader.Seq = 0;
+		orderTarget.OrderProfile.Ticks = ticks;
+		orderTarget.OrderProfile.Quantity = 1;   // positive quantity = buy
 		std::cout << "Routing create: buy 1 @ ticks " << ticks << " (" << ticks * tickSize << ")\n";
-		router.OnOrderTarget(target);
+		router.OnOrderTarget(orderTarget);
 
 		// Step 7: Walk the lifecycle as states come back: replace one tick higher once resting, then cancel once the replace confirms.
 		bool replaceSent = false, cancelSent = false;
@@ -113,7 +113,7 @@ int main(int argc, char** argv)
 			gateway.Poll();
 			if (isResting && !replaceSent)
 			{
-				Execution::OrderTarget amend = target;
+				Execution::OrderTarget amend = orderTarget;
 				amend.OrderTargetAction = Execution::OrderTargetAction::Amend;
 				amend.OrderHeader.Seq = 1;
 				amend.OrderProfile.Ticks = ticks + 1;
@@ -124,7 +124,7 @@ int main(int argc, char** argv)
 			}
 			else if (isResting && replaceSent && !cancelSent)
 			{
-				Execution::OrderTarget cancel = target;
+				Execution::OrderTarget cancel = orderTarget;
 				cancel.OrderTargetAction = Execution::OrderTargetAction::Cancel;
 				cancel.OrderHeader.Seq = 2;
 				std::cout << "Routing cancel for order " << cancel.OrderHeader.OrderId << "\n";

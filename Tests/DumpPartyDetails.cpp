@@ -31,7 +31,7 @@ int main(int argc, char** argv)
 
 	std::array<uint8_t, 512> buf{};
 	size_t len = ILink3::EncodePartyDetailsDefinitionRequest(config.Parties, /*reqId*/ 1808566498ULL,
-		/*seqNo*/ 1, /*sendingTime*/ 1784209733809641728ULL, buf);
+		/*seqNum*/ 1, /*sendingTime*/ 1784209733809641728ULL, buf);
 
 	std::printf("Total framed length: %zu bytes\n\n", len);
 

@@ -141,19 +141,19 @@ int main(int argc, char** argv)
 		Socket::SharedArray<Execution::OrderTarget> orderTargets(serverDirectory.string() + "OrderTargets", ordersCapacity, Tools::Access::Write, false);
 
 		Tools::Bitset64 isOrderActive;
-		Execution::OrderTarget target{};
+		Execution::OrderTarget orderTarget{};
 		// The client, strategy, and instrument ids pack into the client order id; the allocator then assigns its slot and generation.
-		target.OrderHeader.OrderId.ClientId(clientId).StrategyId(clientId).InstrumentId(instrumentId);
-		target.OrderHeader.Seq = 1;
-		target.OrderTargetAction = Execution::OrderTargetAction::Create;
-		target.OrderTargetStatus = Execution::OrderStateStatus::Active;
-		target.OrderProfile.Ticks = ticks;
-		target.OrderProfile.Quantity = 1;
-		if (!Execution::OrderIdAllocator::TryAllocate(isOrderActive, target.OrderHeader.OrderId))
+		orderTarget.OrderHeader.OrderId.ClientId(clientId).StrategyId(clientId).InstrumentId(instrumentId);
+		orderTarget.OrderHeader.Seq = 1;
+		orderTarget.OrderTargetAction = Execution::OrderTargetAction::Create;
+		orderTarget.OrderTargetStatus = Execution::OrderStateStatus::Active;
+		orderTarget.OrderProfile.Ticks = ticks;
+		orderTarget.OrderProfile.Quantity = 1;
+		if (!Execution::OrderIdAllocator::TryAllocate(isOrderActive, orderTarget.OrderHeader.OrderId))
 			throw std::runtime_error("could not allocate a client order id");
-		const int32_t globalOrderIndex = target.OrderHeader.OrderId.GlobalIndex();
-		orderTargets[globalOrderIndex].Write(target);
-		socket.Write(/*channel*/ 2, target);
+		const int32_t globalOrderIndex = orderTarget.OrderHeader.OrderId.GlobalIndex();
+		orderTargets[globalOrderIndex].Write(orderTarget);
+		socket.Write(/*channel*/ 2, orderTarget);
 		std::cout << "Sent create: buy 1 @ ticks " << ticks << " (" << ticks * tickSize << ")." << std::endl;
 
 		// Step 6: Read the order states back: create ack (revision 0), exchange acceptance (revision 1) — cancel on that — then done.
@@ -167,11 +167,11 @@ int main(int argc, char** argv)
 			{
 				case static_cast<uint8_t>(Execution::OrderType::OrderState):
 				{
-					const Execution::OrderState& state = *reinterpret_cast<const Execution::OrderState*>(message.data());
-					std::cout << "\n-> OrderState: " << state.ToString() << std::endl;
-					if (state.OrderStateStatus == Execution::OrderStateStatus::Done)
+					const Execution::OrderState& orderState = *reinterpret_cast<const Execution::OrderState*>(message.data());
+					std::cout << "\n-> OrderState: " << orderState.ToString() << std::endl;
+					if (orderState.OrderStateStatus == Execution::OrderStateStatus::Done)
 						done = true;
-					else if (state.OrderHeader.Seq >= 1 && !cancelSent)
+					else if (orderState.OrderHeader.Seq >= 1 && !cancelSent)
 					{
 						// The queue position lands in the shared order state (the strategy's real read path), on the market-data thread's clock — poll it briefly.
 						int32_t quantityAhead = 0;
@@ -183,7 +183,7 @@ int main(int argc, char** argv)
 								break;   // a real count, or -1 = unknown (below the visible window)
 							std::this_thread::sleep_for(std::chrono::milliseconds(5));
 						}
-						std::cout << "QuantityAhead (order state) = " << quantityAhead << std::endl;
+						std::cout << "QuantityAhead (order orderState) = " << quantityAhead << std::endl;
 
 						// Leave mode ends here with the order still working; disconnecting hands it to cancel-on-disconnect for the next run to recover.
 						if (leaveOrder)
@@ -202,11 +202,11 @@ int main(int argc, char** argv)
 						}
 
 						// A cancel carries the empty cancel profile — a same-profile next-revision target reads as a no-op and is discarded.
-						target.OrderTargetAction = Execution::OrderTargetAction::Cancel;
-						target.OrderHeader.Seq = 2;
-						target.OrderProfile = Execution::OrderProfile::Cancel();
-						orderTargets[globalOrderIndex].Write(target);
-						socket.Write(/*channel*/ 2, target);
+						orderTarget.OrderTargetAction = Execution::OrderTargetAction::Cancel;
+						orderTarget.OrderHeader.Seq = 2;
+						orderTarget.OrderProfile = Execution::OrderProfile::Cancel();
+						orderTargets[globalOrderIndex].Write(orderTarget);
+						socket.Write(/*channel*/ 2, orderTarget);
 						cancelSent = true;
 						std::cout << "Sent cancel." << std::endl;
 					}
@@ -214,8 +214,8 @@ int main(int argc, char** argv)
 				}
 				case static_cast<uint8_t>(Execution::OrderType::OrderRejected):
 				{
-					const Execution::OrderRejected& rejected = *reinterpret_cast<const Execution::OrderRejected*>(message.data());
-					std::cout << "\n-> OrderRejected: " << rejected.ToString() << std::endl;
+					const Execution::OrderRejected& orderRejected = *reinterpret_cast<const Execution::OrderRejected*>(message.data());
+					std::cout << "\n-> OrderRejected: " << orderRejected.ToString() << std::endl;
 					done = true;
 					break;
 				}
