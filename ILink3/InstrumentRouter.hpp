@@ -132,11 +132,6 @@ public:
 	std::function<void(const Execution::OrderRejected&, const std::string&)> OrderRejected;
 	std::function<void(const Execution::Fill&)> OnFill;
 
-	// Wired by the owner: the strategy's latest order target for a client order id, straight
-	// from the shared target array. Read when a create's acknowledgment lands, to send any
-	// newer revision the strategy asked for while the create was still in flight.
-	std::function<Execution::OrderTarget(uint64_t clientOrderId)> ReadOrderTarget;
-
 	// Wired by the owner: the last ACKED order state for a client order id, from the server's
 	// shared state array — the durable truth a fill is attributed to (it outlives this
 	// router: a fill recovered after a restart still finds the revision acked before it).
