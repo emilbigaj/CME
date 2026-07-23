@@ -1,8 +1,7 @@
-// Known-answer tests for the logon signer. Each check feeds a fixed input and compares the
-// result against a value published by an independent authority, so any change that would
-// break how we sign a logon is caught here — offline, before a live connection. It covers
-// the signing algorithm, the key decoding, and the exact strings CME's specification signs.
-// Exit code zero means every value matched.
+// Known-answer tests for the logon signer: each check feeds a fixed input and compares against a
+// value published by an independent authority, so any change to how we sign a logon is caught here
+// — offline, before a live connection. Covers the signing algorithm, the key decoding, and the
+// exact strings CME's specification signs. Exit code zero means every value matched.
 
 #include "Hmac.hpp"
 #include <cstdio>
@@ -43,8 +42,7 @@ int main()
 {
 	using ILink3::Hmac;
 
-	// Step 1: The signing algorithm against its official published test vectors (from the
-	// internet standard numbered 4231).
+	// Step 1: The signing algorithm against its published test vectors (internet standard 4231).
 	{
 		std::vector<uint8_t> key(20, 0x0b);
 		Check(ToHex(Hmac::HmacSha256(key, "Hi There")) ==
@@ -67,9 +65,7 @@ int main()
 			"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "signing vector 6");
 	}
 
-	// Step 2: Key decoding against the encoding standard's published vectors (numbered 4648),
-	// covering padded and unpadded forms, the url-safe characters, and rejection of the two
-	// standard-base64 symbols we must not accept.
+	// Step 2: Key decoding against the encoding standard's published vectors (numbered 4648).
 	{
 		auto decodesTo = [](std::string_view in, std::string_view expected)
 		{

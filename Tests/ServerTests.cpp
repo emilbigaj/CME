@@ -50,27 +50,22 @@ int main(int argc, char** argv)
 	}
 	const int32_t securityId = std::stoi(argv[4]);
 	const int32_t ticksBelowBid = (argc > 5) ? std::stoi(argv[5]) : 0;
-	// Two failure-path modes. "leave" keeps the working order (skips the cancel): on
-	// disconnect CME cancels it and publishes the cancel report into the closed session — the
-	// NEXT run must recover it by retransmission. "drop" kills the connection mid-run with
-	// the order still working: THIS run must reconnect, resume, recover the cancel report,
-	// and land it in the live order state — the full mid-session recovery path.
+	// Two failure-path modes: "leave" keeps the order working for the NEXT run to recover by
+	// retransmission; "drop" kills the connection mid-run so THIS run must reconnect and recover it.
 	const std::string mode = argc > 6 ? argv[6] : "";
 	const bool leaveOrder = mode == "leave";
 	const bool dropConnection = mode == "drop";
 
 	try
 	{
-		// Step 1: The pieces the server needs: settings, the instrument file, and a stub logging
-		// server accepting the connections a real logging server normally takes.
+		// Step 1: The pieces the server needs: settings, the instrument file, and a stub logging server.
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(argv[1]);
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argv[2]);
 		Mdp3::ChannelConfig channels = Mdp3::ChannelConfig::Load(argv[3]);
 		const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath("CME");
 		Socket::ServerSocket loggingStub(Provider::Context::GetLoggingServerDirectoryPath(serverDirectory).string(), 8);
 		loggingStub.Listen();
-		// Stop the stub's listen thread on every exit path — a joinable thread in a destructor
-		// otherwise terminates the process during unwind.
+		// Stop the stub's listen thread on every exit path, or a joinable thread in a destructor terminates the process during unwind.
 		struct StubGuard { Socket::ServerSocket& Stub; ~StubGuard() { Stub.Dispose(); } } stubGuard{loggingStub};
 
 		// Step 2: Start the CME server: the E-mini S&P segment on core group 2.
@@ -114,9 +109,7 @@ int main(int argc, char** argv)
 		const int32_t instrumentId = allocated.InstrumentId;
 		std::cout << "Allocated instrument " << instrumentId << " (" << allocated.Symbol.ToString() << ")." << std::endl;
 
-		// Step 4b: Set the algo live — the risk layer discards algo orders while it is paused
-		// (the default). The server echoes the position back on the segment channel; wait for it
-		// so the order that follows is validated against the live status.
+		// Step 4b: Set the algo live — the risk layer discards algo orders while paused; wait for the echo so the following order is validated live.
 		Provider::ControlAlgoStatus algoLive{};
 		algoLive.ClientId = clientId;
 		algoLive.StrategyId = clientId;
@@ -127,9 +120,7 @@ int main(int argc, char** argv)
 			throw std::runtime_error("no algo-status reply");
 		std::cout << "Algo set live." << std::endl;
 
-		// Step 5: Join a real queue: wait for the live book, then rest one tick below the best
-		// bid — a level with genuine resting quantity ahead of us, so the published
-		// quantity-ahead is a real number. (One tick off the touch keeps the fill chance low.)
+		// Step 5: Wait for the live book, then rest one tick below the best bid — genuine quantity ahead, low fill chance.
 		const SecDef::Loaded& instrument = *secdef.FindBySecurityId(securityId);
 		const double tickSize = instrument.Header.AsInstrumentHeader().TickSize;
 		Socket::SharedArray<Data::MarketByPrice64> books(serverDirectory.string() + "MarketsByPrice", 64, Tools::Access::Read);
@@ -151,8 +142,7 @@ int main(int argc, char** argv)
 
 		Tools::Bitset64 isOrderActive;
 		Execution::OrderTarget target{};
-		// The client, strategy, and instrument ids are packed inside the client order id; the
-		// allocator then assigns this order's slot and generation.
+		// The client, strategy, and instrument ids pack into the client order id; the allocator then assigns its slot and generation.
 		target.OrderHeader.OrderId.ClientId(clientId).StrategyId(clientId).InstrumentId(instrumentId);
 		target.OrderHeader.Seq = 1;
 		target.OrderTargetAction = Execution::OrderTargetAction::Create;
@@ -166,8 +156,7 @@ int main(int argc, char** argv)
 		socket.Write(/*channel*/ 2, target);
 		std::cout << "Sent create: buy 1 @ ticks " << ticks << " (" << ticks * tickSize << ")." << std::endl;
 
-		// Step 6: Read the order states back: the create acknowledgment (revision 0), then the
-		// exchange acceptance (revision 1) — cancel on that — then done after the cancel.
+		// Step 6: Read the order states back: create ack (revision 0), exchange acceptance (revision 1) — cancel on that — then done.
 		bool cancelSent = false, done = false;
 		const int64_t start = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 		while (!done && (Tools::Timestamp::UtcNow().NanosSinceEpoch - start) / 1'000'000'000LL < 15)
@@ -184,8 +173,7 @@ int main(int argc, char** argv)
 						done = true;
 					else if (state.OrderHeader.Seq >= 1 && !cancelSent)
 					{
-						// The queue position lands in the shared order state (the strategy's real
-						// read path), on the market-data thread's clock — poll it briefly.
+						// The queue position lands in the shared order state (the strategy's real read path), on the market-data thread's clock — poll it briefly.
 						int32_t quantityAhead = 0;
 						const int64_t queueWait = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 						while ((Tools::Timestamp::UtcNow().NanosSinceEpoch - queueWait) / 1'000'000'000LL < 3)
@@ -197,8 +185,7 @@ int main(int argc, char** argv)
 						}
 						std::cout << "QuantityAhead (order state) = " << quantityAhead << std::endl;
 
-						// Leave mode ends here with the order still working; disconnecting
-						// hands it to cancel-on-disconnect for the next run to recover.
+						// Leave mode ends here with the order still working; disconnecting hands it to cancel-on-disconnect for the next run to recover.
 						if (leaveOrder)
 						{
 							std::cout << "Leaving the order working (retransmission test)." << std::endl;
@@ -206,12 +193,7 @@ int main(int argc, char** argv)
 							break;
 						}
 
-						// Drop mode kills the connection with the order still working, then
-						// pauses while the server reconnects (CME refuses an immediate
-						// re-establishment while it still holds the dropped connection, and
-						// within its grace window the session — and the order — survive).
-						// The cancel below then rides the RESUMED session: reaching Done
-						// proves the order lived through the drop and the session came back.
+						// Drop mode kills the connection with the order still working, then pauses for the server to reconnect within CME's grace window; the cancel then rides the resumed session, and reaching Done proves it survived.
 						if (dropConnection)
 						{
 							std::cout << "Dropping the connection (reconnect test)..." << std::endl;
@@ -219,8 +201,7 @@ int main(int argc, char** argv)
 							std::this_thread::sleep_for(std::chrono::seconds(4));
 						}
 
-						// A cancel carries the empty cancel profile — a next-revision target with
-						// the same profile as the working state reads as a no-op and is discarded.
+						// A cancel carries the empty cancel profile — a same-profile next-revision target reads as a no-op and is discarded.
 						target.OrderTargetAction = Execution::OrderTargetAction::Cancel;
 						target.OrderHeader.Seq = 2;
 						target.OrderProfile = Execution::OrderProfile::Cancel();

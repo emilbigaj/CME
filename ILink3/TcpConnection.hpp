@@ -1,10 +1,9 @@
 #pragma once
 
-// Minimal blocking network client for one long-lived iLink 3 session. It uses the ordinary
-// operating-system socket calls: run the process under Solarflare's `onload` and the exact
-// same code becomes kernel-bypass accelerated with no change (the onload-first stage of the
-// transport plan). The faster cut-through send path comes later, behind this same
-// Send / Recv surface.
+// Minimal blocking network client for one long-lived iLink 3 session. It uses ordinary
+// operating-system socket calls: run under Solarflare's `onload` and the same code becomes
+// kernel-bypass accelerated unchanged (the onload-first stage of the transport plan); the
+// faster cut-through send path comes later, behind this same Send / Recv surface.
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -25,13 +24,12 @@
 namespace ILink3
 {
 
-// Owns a single open connection and closes it automatically when destroyed. It cannot be
-// copied (two owners of one connection would be a bug), but it can be moved, which hands the
-// connection to a new owner and leaves the old one empty. Framing the byte stream into
-// messages is the caller's job — this class only opens, sends, receives, and closes.
+// Owns a single open connection and closes it automatically when destroyed. Move-only (two
+// owners of one connection would be a bug); a move hands the connection over and empties the
+// source. Framing the byte stream into messages is the caller's job.
 class TcpConnection
 {
-	int _fd = -1;   // operating-system handle for the open connection; -1 means none
+	int _fd = -1;   // operating-system handle; -1 means none
 
 public:
 	TcpConnection() = default;
@@ -45,16 +43,13 @@ public:
 	TcpConnection(const TcpConnection&) = delete;
 	TcpConnection& operator=(const TcpConnection&) = delete;
 
-	// Move: take over the other object's connection and leave it empty so its destructor
-	// does nothing.
+	// Move: take over the other object's connection and leave it empty.
 	TcpConnection(TcpConnection&& other) noexcept : _fd(other._fd) { other._fd = -1; }
 
 	// True while a connection is open.
 	bool IsOpen() const { return _fd >= 0; }
 
-	// Open a blocking connection to the numeric address and port; throws on any failure. The
-	// handshake itself is bounded by connectTimeoutMs, so a dead or unreachable gateway fails
-	// fast instead of holding the calling thread for the operating system's long default.
+	// Open a blocking connection to the numeric address and port; throws on failure. The handshake is bounded by connectTimeoutMs so a dead gateway fails fast, not on the operating system's long default.
 	void Connect(const std::string& ip, uint16_t port, int recvTimeoutSeconds = 10, int connectTimeoutMs = 2000)
 	{
 		// Step 1: Drop any connection already held so this object owns at most one.
@@ -65,13 +60,11 @@ public:
 		if (_fd < 0)
 			throw std::runtime_error(std::string("TcpConnection: socket() failed: ") + std::strerror(errno));
 
-		// Step 3: Turn off the built-in delay that batches up tiny sends, so a small order
-		// message goes out immediately instead of waiting to be grouped with more data.
+		// Step 3: Turn off the delay that batches tiny sends, so a small order message goes out immediately.
 		int one = 1;
 		::setsockopt(_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-		// Step 4: Put a time limit on blocking receives and sends so they give up after the
-		// timeout instead of hanging forever. (This does not limit the connect below.)
+		// Step 4: Time-limit blocking receives and sends so they give up instead of hanging forever (does not bound the connect below).
 		timeval timeout{};
 		timeout.tv_sec = recvTimeoutSeconds;
 		::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -87,9 +80,7 @@ public:
 			throw std::runtime_error("TcpConnection: bad address " + ip);
 		}
 
-		// Step 6: Perform the handshake without blocking beyond the time limit: start it with
-		// the socket in non-blocking mode, wait for the result with a bounded poll, then read
-		// the outcome and restore blocking mode.
+		// Step 6: Handshake within the time limit — start non-blocking, wait with a bounded poll, read the outcome, restore blocking mode.
 		const int flags = ::fcntl(_fd, F_GETFL, 0);
 		::fcntl(_fd, F_SETFL, flags | O_NONBLOCK);
 		if (::connect(_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
@@ -118,9 +109,7 @@ public:
 		::fcntl(_fd, F_SETFL, flags);
 	}
 
-	// Change the receive time limit on the open connection. Logon uses a generous limit (a
-	// reply is expected); a serving loop then shortens it so a quiet connection hands control
-	// back almost immediately instead of stalling the loop.
+	// Change the receive time limit: logon uses a generous one (a reply is expected); a serving loop shortens it so a quiet connection hands control back almost immediately.
 	void SetReceiveTimeout(int milliseconds)
 	{
 		timeval timeout{};
@@ -136,13 +125,10 @@ public:
 		size_t sent = 0;
 		while (sent < data.size())
 		{
-			// Step 2: Send the remaining slice. The no-signal flag means a dead connection
-			// reports an error instead of killing the whole process with a signal.
+			// Step 2: Send the remaining slice; the no-signal flag makes a dead connection report an error instead of killing the process.
 			ssize_t n = ::send(_fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
 
-			// Step 3: On failure, retry if the call was merely interrupted; otherwise throw
-			// (a timeout or real error may leave a half-written message, so the caller must
-			// tear the session down).
+			// Step 3: On failure retry if merely interrupted; otherwise throw — a half-written message means the caller must tear the session down.
 			if (n <= 0)
 			{
 				if (n < 0 && errno == EINTR)
@@ -155,8 +141,7 @@ public:
 		}
 	}
 
-	// Read once. Returns the byte count, 0 if the peer closed, or -1 on timeout; throws on a
-	// real error. Reassembling bytes into whole messages is the caller's job.
+	// Read once: byte count, 0 if the peer closed, or -1 on timeout; throws on a real error. Reassembling bytes into whole messages is the caller's job.
 	ssize_t Recv(std::span<uint8_t> buffer)
 	{
 		// Step 1: Read whatever is available, up to the buffer size.

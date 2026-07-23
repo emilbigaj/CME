@@ -65,8 +65,7 @@ int main(int argc, char** argv)
 			if (packets == 0)
 			{
 				firstSeq = sequenceNumber;
-				// The adapter's arrival stamp against this machine's clock: a small steady
-				// difference means the adapter clock is disciplined; zero means no stamping.
+				// Adapter arrival stamp vs this machine's clock: a steady lead means a disciplined adapter clock, zero means no stamping.
 				const int64_t softwareNanos = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 				std::cout << "first packet: adapter stamp " << receiver.LastNicTimestampNanos
 				          << ", software clock " << softwareNanos

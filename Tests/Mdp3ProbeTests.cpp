@@ -1,11 +1,9 @@
 // The market-data connectivity probe: answers whether CME's multicast feeds actually reach
-// this machine on a given interface. It reads the channel configuration, joins a channel's
-// incremental A and B feeds and its snapshot feed, and reports what arrives — packet and byte
-// counts and the packet sequence numbers — over a fixed window. The snapshot feed cycles
-// continuously through market hours, so silence on all three during the session points to the
-// network (multicast not provisioned or wrong interface), not to a quiet market. As a second
-// signal it checks the channel's TCP replay service, whose reachability does not depend on
-// multicast routing at all.
+// this machine on a given interface. It joins a channel's incremental A and B feeds and its
+// snapshot feed and reports what arrives — packet and byte counts and sequence numbers — over
+// a fixed window. The snapshot feed cycles all through market hours, so silence on all three
+// points to the network (multicast not provisioned or wrong interface), not a quiet market; as
+// an independent signal it also checks the channel's TCP replay service.
 //
 //   Mdp3Probe <config.xml> [channelId=310] [interfaceIp=10.220.14.4] [seconds=15]
 

@@ -1,30 +1,20 @@
 #pragma once
 
 // Turns a channel's incremental market-data messages into the trading server's book and trade
-// ticks, for the instruments the server subscribed. One builder per channel, driven by the
-// segment's market-data thread; everything here is single-threaded.
+// ticks, for subscribed instruments. One builder per channel, driven by the segment's
+// market-data thread; everything here is single-threaded. Book updates arrive as absolute level
+// states grouped into match events that may span messages; level changes gather per instrument
+// and publish once at end-of-event, so a strategy never acts on half an event. The published
+// tick keys levels by price with absolute quantities, zero removing the level; trades publish
+// immediately.
 //
-// The exchange sends book updates as absolute states of a price level — this many resting at
-// this price, or the level deleted — grouped into match events that may span several messages.
-// Level changes are gathered per instrument as they arrive and published once, when the event
-// ends (the end-of-event flag), so a strategy never acts on half an event. The published tick
-// is the server's market-by-price update: absolute quantities per price, zero removing the
-// level; the server's own book keys levels by price, so the exchange's positional level number
-// is not needed. Trades publish immediately as trade ticks.
-//
-// Prices arrive as nine-decimal mantissas and leave as tick counts, through the same
-// per-instrument scale the order path uses (one tick = a fixed mantissa step, set once at
-// subscription). Instrument lookup on the hot path is a binary search over a small sorted
-// array — a channel carries at most a few dozen subscribed instruments — with no hashing and
-// no allocation anywhere past subscription.
-//
-// Correctness from the first minute comes from the snapshot feed. Every instrument starts
-// stale — its incremental book changes are dropped — until a snapshot rebuilds its book whole
-// (published through the same update path, with removals for levels the snapshot no longer
-// shows) and hands over the instrument's update sequence; incrementals then apply only past
-// that point. A gap in the channel's packet sequence marks everything stale again and the
-// same recovery runs. A channel reset empties every book and does likewise. Bulk window-edge
-// deletes expand against the current book into per-level removals.
+// Prices arrive as nine-decimal mantissas and leave as tick counts through the order path's
+// per-instrument scale; instrument lookup is a binary search over a small sorted array, no
+// hashing or allocation past subscription. Correctness comes from the snapshot feed: every
+// instrument starts stale (incrementals dropped) until a snapshot rebuilds its book whole
+// (through the same update path, with removals for levels it no longer shows) and hands over its
+// update sequence. A packet-sequence gap or channel reset marks everything stale and reruns
+// recovery; bulk window-edge deletes expand against the current book into per-level removals.
 
 #include "PacketWalker.hpp"
 #include "QueueTracker.hpp"
@@ -47,9 +37,7 @@ namespace Mdp3
 
 class BookBuilder
 {
-	// The most price levels one match event can touch per side of one instrument. The visible
-	// book is ten levels; an event that shifts the window touches at most the old and new sets,
-	// and a bulk window-edge delete can expand to the whole visible side.
+	// The most price levels one match event can touch per side of one instrument (window shift or bulk delete).
 	static constexpr int32_t MaxLevelsPerEvent = 40;
 
 	// A snapshot rebuild can carry a full side plus removals for everything the book held.
@@ -65,8 +53,7 @@ class BookBuilder
 		bool Synced = false;              // false until a snapshot has rebuilt this book
 	};
 
-	// The level changes gathered for one instrument during the current match event. Quantities
-	// are absolute; the same price updated twice within an event keeps only the latest state.
+	// The absolute level changes gathered for one instrument during the current match event (latest state per price wins).
 	struct Pending
 	{
 		Data::Level Bids[MaxLevelsPerEvent];
@@ -90,17 +77,14 @@ class BookBuilder
 	int32_t _staleCount = 0;
 
 public:
-	// Called with each finished book update (absolute quantities per price) and each trade.
-	// The owner wires these to the server, which broadcasts to the subscribed strategies.
+	// Each finished book update and each trade; the owner wires these to the server for broadcast.
 	std::function<void(Data::MarketByPrice&, std::span<uint8_t>)> OnMarketByPrice;
 	std::function<void(const Data::Trade&)> OnTrade;
 
-	// The queue positions of our own working orders, fed from the same walk (order events at
-	// their prices) and settled after each book flush, when the level totals are current.
+	// Queue positions of our own working orders, fed from the same walk and settled after each book flush.
 	QueueTracker Queue;
 
-	// Wired by the owner: the authoritative book's current levels for one side (best first),
-	// used to expand bulk deletes and to emit removals on snapshot rebuilds and resets.
+	// Wired by the owner: the authoritative book's current levels for one side (best first), for expanding bulk deletes and emitting removals.
 	std::function<int32_t(int32_t instrumentId, bool isBid, Data::Level* levels, int32_t capacity)> ReadSide;
 
 	// Counters for judgement: how the recovery machinery has been exercised.
@@ -110,10 +94,7 @@ public:
 	uint64_t BulkDeletes = 0;       // window-edge bulk deletes expanded and applied
 	uint64_t StatusChanges = 0;     // trading-status messages seen (logged, not yet acted on)
 
-	// Register an instrument (cold; called between packets by the owning thread). tickSize is
-	// the conventional tick, displayFactor the exchange's raw-to-conventional scale — the same
-	// pair the order path uses. Slots are stable: a new subscription never disturbs the pending
-	// event state of the existing ones.
+	// Register an instrument (cold, between packets); slots stay stable so a new subscription never disturbs existing pending events.
 	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor)
 	{
 		Instrument instrument;
@@ -131,13 +112,10 @@ public:
 		_dirty.reserve(_instruments.size());
 	}
 
-	// Consume one datagram: gather book changes, publish trades, and flush the book at each
-	// end of event. `nicTimestamp` is when the datagram hit the wire on our side.
+	// Consume one datagram: gather book changes, publish trades, flush the book at each end of event (`nicTimestamp` = wire arrival on our side).
 	void OnPacket(std::span<const uint8_t> datagram, Tools::Timestamp nicTimestamp)
 	{
-		// Step 1: Frame the packet and police the channel's packet sequence: a gap means missed
-		// packets, so every book is suspect until a snapshot rebuilds it. Late or repeated
-		// packets are dropped.
+		// Step 1: Frame the packet and police the sequence; a gap marks every book stale, late or repeated packets are dropped.
 		PacketWalker walker(datagram);
 		if (!walker.Valid())
 			return;
@@ -152,8 +130,7 @@ public:
 		_lastPacketSeqNum = sequenceNumber;
 		const Tools::Timestamp sendingTimestamp(static_cast<int64_t>(walker.Header().SendingTime));
 
-		// Step 2: Walk the messages. Any message kind can carry the end-of-event flag, which
-		// flushes the changed books and settles the queue tracker for the event just closed.
+		// Step 2: Walk the messages; any kind can carry the end-of-event flag, which flushes the changed books and settles the queue tracker.
 		auto endEvent = [&] { Flush(sendingTimestamp, nicTimestamp); Queue.OnEndOfEvent(); };
 		MessageView message;
 		while (walker.TryNext(message))
@@ -193,8 +170,7 @@ public:
 				}
 				case ChannelReset::TemplateId:
 				{
-					// The channel restarted: empty every book (removals through the same update
-					// path) and recover everything from snapshots.
+					// The channel restarted: empty every book (removals through the same update path) and recover from snapshots.
 					std::cout << "BookBuilder: channel reset — clearing books.\n";
 					for (size_t slot = 0; slot < _instruments.size(); ++slot)
 						EmitRemovalsOnly(static_cast<int32_t>(slot), sendingTimestamp, nicTimestamp);
@@ -219,8 +195,7 @@ public:
 	// How many subscribed instruments still await a snapshot rebuild.
 	int32_t StaleCount() const { return _staleCount; }
 
-	// Consume one datagram from the snapshot feed: rebuild any still-stale instrument whose
-	// full refresh appears. Cheap when nothing is stale.
+	// Consume one snapshot-feed datagram: rebuild any still-stale instrument whose full refresh appears (cheap when nothing is stale).
 	void OnSnapshotPacket(std::span<const uint8_t> datagram, Tools::Timestamp nicTimestamp)
 	{
 		if (_staleCount == 0)
@@ -238,8 +213,7 @@ public:
 	}
 
 private:
-	// The subscription slot for an exchange id, or -1 if not subscribed. Binary search over the
-	// small sorted index: no hashing, a handful of predictable compares.
+	// The subscription slot for an exchange id, or -1 if not subscribed; binary search over the small sorted index, no hashing.
 	int32_t Find(int32_t securityId) const
 	{
 		int32_t low = 0;
@@ -272,8 +246,7 @@ private:
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		Pending& pending = _pending[static_cast<size_t>(slot)];
 
-		// Step 2: The recovery gate. A stale book takes nothing until its snapshot; a synced one
-		// takes only changes past its resync anchor (drops the overlap a fresh snapshot covers).
+		// Step 2: The recovery gate: a stale book takes nothing until its snapshot; a synced one takes only changes past its resync anchor.
 		if (!instrument.Synced)
 		{
 			++StaleDrops;
@@ -283,9 +256,7 @@ private:
 			return;
 		instrument.LastRptSeq = entry.RptSeq;
 
-		// Step 3: A bulk window-edge delete names one price and clears everything at or beyond
-		// it toward the top (delete-thru) or the bottom (delete-from); expand it against the
-		// pending state and the current book into per-level removals.
+		// Step 3: A bulk delete clears everything at or beyond one price toward the top (delete-thru) or bottom (delete-from); expand against pending and current book into per-level removals.
 		const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 		if (entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom)
 		{
@@ -313,8 +284,7 @@ private:
 			return;
 		}
 
-		// Step 4: The level's new absolute state — zero when deleted — folded into the pending
-		// side; the same price twice in one event keeps the latest.
+		// Step 4: The level's new absolute state (zero when deleted) folded into the pending side.
 		const int32_t quantity = entry.MDUpdateAction == MDUpdateAction::Delete ? 0 : entry.MDEntrySize;
 		FoldPending(pending, isBid, ticks, quantity);
 		MarkDirty(slot, pending, transactTime);
@@ -361,9 +331,7 @@ private:
 		}
 	}
 
-	// Rebuild one stale instrument's book from its full refresh: the snapshot's levels as
-	// absolutes, removals for levels the book holds that the snapshot no longer shows, all
-	// through the same update path. Hands over the instrument's update sequence and syncs it.
+	// Rebuild one stale instrument's book from its full refresh (snapshot levels plus removals for what it no longer shows), then sync at its update sequence.
 	void RebuildFromSnapshot(const SnapshotFullRefresh& snapshot, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		// Step 1: Only subscribed instruments still awaiting their snapshot.
@@ -423,10 +391,7 @@ private:
 		++SnapshotResyncs;
 	}
 
-	// Lay one market-by-price tick out in the shared buffer — header, then bids, then asks
-	// directly after them — and hand it to the owner. Every publish site funnels through here.
-	// `allowEmpty` publishes a zero-level tick (a dirty slot that still closes an event); the
-	// snapshot and reset paths pass false, so an all-removed book publishes nothing.
+	// Lay one market-by-price tick out in the shared buffer (header, bids, asks) and hand it to the owner; the sole publish funnel, `allowEmpty` true lets a dirty zero-level slot still close an event.
 	void EmitTick(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount, const Data::Level* asks, int32_t asksCount, bool allowEmpty)
 	{
 		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
@@ -468,8 +433,7 @@ private:
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			Pending& pending = _pending[static_cast<size_t>(slot)];
 
-			// Step 1: Assemble and publish the update tick — even an all-zero-level one, since a
-			// dirty slot with no levels still closes the event for the owner.
+			// Step 1: Assemble and publish the update tick — even all-zero-level, since a dirty slot still closes the event.
 			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
 			         /*allowEmpty*/ true);
 
@@ -481,8 +445,7 @@ private:
 		_dirty.clear();
 	}
 
-	// Feed the order events piggybacked on a book message to the queue tracker; each references
-	// the level entry it belongs to, which names the instrument, side, and price.
+	// Feed the order events piggybacked on a book message to the queue tracker; each references the level entry naming its instrument, side, and price.
 	void FeedOrderEntries(MDIncrementalRefreshBookGroups& groups, Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries>& entries)
 	{
 		for (const MDIncrementalRefreshBook_NoOrderIDEntries& orderEntry : groups.NoOrderIDEntries())
@@ -505,8 +468,7 @@ private:
 		}
 	}
 
-	// Feed the standalone order events (the full-depth stream: changes below the visible window
-	// arrive only here) to the queue tracker.
+	// Feed the standalone order events to the queue tracker (the full-depth stream: changes below the visible window arrive only here).
 	void FeedStandaloneOrderEntries(const MDIncrementalRefreshOrderBook& orderBook)
 	{
 		for (const MDIncrementalRefreshOrderBook_NoMDEntries& entry : MDIncrementalRefreshOrderBookGroups::Of(orderBook).NoMDEntries())
@@ -522,8 +484,7 @@ private:
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 
-			// This message speaks in level actions; translate to the order actions (the bulk
-			// window-shift actions carry no order detail and do not occur here).
+			// This message speaks in level actions; translate to order actions (bulk window-shift actions carry no order detail and do not occur here).
 			OrderUpdateAction action;
 			switch (entry.MDUpdateAction)
 			{
@@ -556,8 +517,7 @@ private:
 		if (OnTrade)
 			OnTrade(trade);
 
-		// A buy aggressor consumes resting offers; a sell consumes resting bids. Feed the queue
-		// tracker the resting side (no queue movement when the aggressor is unknown).
+		// A buy aggressor consumes resting offers, a sell resting bids; feed the queue tracker the resting side (none when the aggressor is unknown).
 		if (Queue.HasOrders() && entry.AggressorSide != AggressorSide::NoAggressor)
 			Queue.OnTradeEntry(entry.SecurityID, entry.AggressorSide == AggressorSide::Sell, trade.Level.Ticks, entry.MDEntrySize);
 	}

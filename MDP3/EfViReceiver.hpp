@@ -4,14 +4,11 @@
 // It presents the exact surface of UdpReceiver (Join / Recv / Close), so the packet walker
 // and book builder run on either without change: Recv hands back one datagram's UDP payload.
 //
-// Two layers cooperate. A plain kernel socket holds the group membership — that is what
-// makes the network deliver the group to this port at all — but is never read. The adapter
-// filter then steers every matching packet straight into this receiver's own buffer ring in
-// user space, never up the kernel stack. Receiving is a poll of the adapter's event queue:
-// no system call, no interrupt, no copy until the payload is handed to the caller.
-//
-// The configuration names interfaces by address (same as the kernel receiver); the matching
-// interface name is resolved from the address at join time.
+// Two layers cooperate: a plain kernel socket holds the group membership — what makes the
+// network deliver the group to this port — but is never read; the adapter filter steers every
+// matching packet straight into this receiver's own user-space buffer ring, never up the kernel
+// stack. Receiving is a poll of the adapter's event queue: no system call, no copy until the
+// payload is handed to the caller.
 
 #include "UdpReceiver.hpp"   // the kernel-level group membership
 
@@ -67,18 +64,14 @@ public:
 	EfViReceiver& operator=(const EfViReceiver&) = delete;
 	~EfViReceiver() { Close(); }
 
-	// Counters the owner may read: frames the adapter flagged bad, and payloads that were
-	// not plain unicast-length datagrams we understood.
+	// Counters the owner may read: frames the adapter flagged bad, and payloads we could not parse.
 	uint64_t Discards = 0;
 	uint64_t Unparsed = 0;
 
-	// The adapter's own arrival stamp for the packet Recv just returned (0 when the adapter
-	// cannot stamp). Absolute accuracy needs the adapter clock disciplined (the time
-	// synchronization daemon); undisciplined, the stamps are still precise relative times.
+	// The adapter's arrival stamp for the packet Recv just returned (0 when it cannot stamp); still precise as relative times when the clock is not disciplined to absolute.
 	int64_t LastNicTimestampNanos = 0;
 
-	// Join a multicast group on the interface with the given address. The time limit is
-	// accepted for surface-compatibility; receiving never blocks.
+	// Join a multicast group on the interface with the given address; the time limit is accepted only for surface-compatibility (receiving never blocks).
 	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp, int recvTimeoutMilliseconds = 100)
 	{
 		(void)recvTimeoutMilliseconds;
@@ -109,8 +102,7 @@ public:
 			_timestamps = true;
 		_prefixLength = ef_vi_receive_prefix_len(&_virtualInterface);
 
-		// Step 3: One contiguous packet-buffer region, registered with the adapter, every
-		// frame posted to the receive ring up front.
+		// Step 3: One adapter-registered packet-buffer region, every frame posted to the receive ring up front.
 		_buffers = static_cast<uint8_t*>(std::aligned_alloc(4096, static_cast<size_t>(BufferCount) * BufferBytes));
 		if (_buffers == nullptr)
 			throw std::runtime_error("EfViReceiver: buffer allocation failed");
@@ -132,8 +124,7 @@ public:
 		_open = true;
 	}
 
-	// Take one datagram's payload if one has arrived: returns its byte count, or -1 when
-	// nothing is waiting. Never blocks — the owning loop is the spin.
+	// Take one datagram's payload if one has arrived: its byte count, or -1 when nothing is waiting; never blocks.
 	ssize_t Recv(std::span<uint8_t> buffer)
 	{
 		// Step 1: When nothing is queued from the last poll, poll the adapter once.
@@ -182,8 +173,7 @@ public:
 	}
 
 private:
-	// One pass over the adapter's event queue; queues every received frame. Returns true
-	// when at least one is now pending.
+	// One pass over the adapter's event queue; queues every received frame, true when at least one is now pending.
 	bool PollAdapter()
 	{
 		ef_event events[16];
@@ -200,8 +190,7 @@ private:
 		return _pendingCount > 0;
 	}
 
-	// Walk one received frame's headers and copy the datagram payload out. Returns the
-	// payload byte count, or -1 for a frame that is not the plain UDP shape expected.
+	// Walk one received frame's headers and copy the datagram payload out: its byte count, or -1 for a frame that is not the plain UDP shape expected.
 	ssize_t CopyPayload(const uint8_t* frame, std::span<uint8_t> buffer)
 	{
 		// Step 1: Ethernet: step over the addresses, and any VLAN tag, to the type.
@@ -254,8 +243,7 @@ private:
 		ef_vi_receive_push(&_virtualInterface);
 	}
 
-	// The name of the interface holding the given address (the settings name interfaces by
-	// address; the adapter wants the name).
+	// The interface name holding the given address (settings name interfaces by address; the adapter wants the name).
 	static std::string InterfaceNameFor(const std::string& interfaceIp)
 	{
 		ifaddrs* all = nullptr;

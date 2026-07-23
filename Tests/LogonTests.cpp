@@ -1,10 +1,9 @@
-// A live logon smoke test against a real CME gateway. It loads a settings file, connects to
-// one market segment's gateway, and performs the two-step logon handshake:
-//   1. Negotiate      -> NegotiationResponse   (identity and signature accepted)
-//   2. Establish      -> EstablishmentAck      (sequenced session is now open)
-// Both logon messages reuse the same session id, and Establish starts the outbound sequence
-// at 1 — a fresh session every run, so nothing needs to be saved between runs. Each sent and
-// received message is logged. It never sends an order, so it cannot trade; safe against New
+// A live logon smoke test against a real CME gateway: load a settings file, connect to one
+// market segment's gateway, and run the two-step logon handshake:
+//   1. Negotiate  -> NegotiationResponse  (identity and signature accepted)
+//   2. Establish  -> EstablishmentAck     (sequenced session is now open)
+// Both messages reuse the same session id and Establish starts the outbound sequence at 1, so
+// every run is a fresh session; it never sends an order, so it cannot trade — safe against New
 // Release while bringing the protocol up.
 //
 //   ILink3Logon <settings.json> [marketSegmentId = 99] [primary | secondary]
@@ -76,8 +75,7 @@ int main(int argc, char** argv)
 			logger.Log(ILink3::Direction::Send, stamp, 0, std::span<const uint8_t>(sendBuffer.data(), length));
 		};
 
-		// Step 7: Helper to receive the next whole message, log it, and hand it back. Uses a
-		// growing buffer plus a read offset, so a message's pointer stays valid across calls.
+		// Step 7: Receive the next whole message, log it, hand it back; a growing buffer plus read offset keeps its pointer valid across calls.
 		std::vector<uint8_t> recvBuffer;
 		size_t consumed = 0;
 		std::array<uint8_t, 4096> chunk{};

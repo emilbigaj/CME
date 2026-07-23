@@ -2,24 +2,18 @@
 
 // The CME trading server: the composition that plugs native market data and order entry into
 // the HFT library's trading-server seam. It owns one Provider::Server (the shared-memory hub
-// the strategies connect to) and, per configured market segment: an order-entry gateway, a
-// market-data receiver and book builder, and the two pinned threads that drive them.
-// Strategies never see CME — they allocate instruments, read books, and send order targets
-// exactly as they do against any other venue server.
+// the strategies connect to) and, per configured market segment, an order-entry gateway, a
+// market-data receiver and book builder, and the two pinned threads that drive them. Strategies
+// never see CME — they allocate instruments, read books, and send order targets exactly as they
+// do against any other venue server.
 //
-// Start-up: the whole instrument universe from the security-definition file — every future and
-// calendar spread — is committed to the server's catalog, each header stamped with its
-// segment's core group when this server trades that segment. When a strategy allocates an
-// instrument, the callback builds its order router and subscribes its market data. From then
-// on the segment's two threads carry everything:
-//
-//   market-data thread (pinned): joins the channel's incremental feed, builds books, and
-//     publishes book updates and trades into the server, which broadcasts to the strategies;
-//   execution thread (pinned): owns the segment's gateway completely — drains the strategies'
-//     order targets and polls the connection — so all session state stays on one core.
-//
-// The threads pin to the cores the segment's settings name, so a segment's market data,
-// execution, and the strategy beside them share one core complex and its cache.
+// At start-up the whole instrument universe is committed to the catalog, each header stamped
+// with its segment's core group; allocating an instrument builds its order router and subscribes
+// its market data. From then on each segment's two threads, pinned to the cores its settings
+// name, carry everything — the market-data thread joins the incremental feed, builds books, and
+// publishes into the server; the execution thread owns the gateway, draining order targets and
+// polling the connection — so its market data, execution, and the strategy beside them share one
+// core complex and its cache.
 
 #include "CmeServerConfig.hpp"
 #include "MarketSegments.hpp"
@@ -57,9 +51,8 @@ template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver> class Ba
 	using GatewayType = ILink3::BasicMarketSegmentGateway<Connection>;
 	using RouterType = ILink3::BasicInstrumentRouter<GatewayType>;
 
-	// One running market segment: its settings, its venue connections, and the handoff of
-	// fresh subscriptions from the admin thread to the market-data thread (a tiny single
-	// producer, single consumer ring — the admin thread writes, the market-data thread reads).
+	// One running market segment: its settings, its venue connections, and the single producer,
+	// single consumer ring handing fresh subscriptions from the admin thread to the market-data thread.
 	struct Segment
 	{
 		MarketSegment Config;
@@ -126,15 +119,13 @@ public:
 		// Step 1: Commit the whole instrument universe to the catalog.
 		CommitCatalog();
 
-		// Step 2: When a strategy allocates an instrument, build its order router and subscribe
-		// its market data.
+		// Step 2: When a strategy allocates an instrument, build its order router and subscribe its market data.
 		_server.AllocateInstrument = [this](const Provider::AllocateInstrument& allocate)
 		{
 			OnAllocateInstrument(allocate);
 		};
 
-		// Step 3: When a strategy sends an order target (already risk-checked by the server),
-		// route it to the instrument's router.
+		// Step 3: Route a strategy's order target (already risk-checked by the server) to the instrument's router.
 		_server.OrderTarget = [this](const Execution::OrderTarget& target)
 		{
 			RouterType* router = _routers[static_cast<size_t>(target.OrderHeader.OrderId.InstrumentId())].get();
@@ -145,8 +136,7 @@ public:
 				          << " (its segment is not served)\n";
 		};
 
-		// Step 4: One segment bundle per configured market segment: the order gateway (and its
-		// message log), the market-data receiver, and the book builder wired into the server.
+		// Step 4: One bundle per configured segment: the order gateway and its message log, the market-data receiver, and the book builder wired into the server.
 		for (const MarketSegment& segmentConfig : _marketSegments.Segments)
 		{
 			auto segment = std::make_unique<Segment>();
@@ -170,8 +160,7 @@ public:
 				_server.OnTrade(trade);
 			};
 
-			// The queue tracker reads the authoritative book (this market-data thread writes it,
-			// so the read is consistent) and publishes into the server-owned order state.
+			// The queue tracker reads the authoritative book (written by this market-data thread, so consistent) and publishes into the server-owned order state.
 			segment->Books.ReadSide = [this](int32_t instrumentId, bool isBid, Data::Level* levels, int32_t capacity)
 			{
 				const Data::MarketByPrice64& book = _server.Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
@@ -189,8 +178,7 @@ public:
 			};
 			segment->Books.Queue.IsPriceVisible = [this](int32_t instrumentId, bool isBid, int32_t ticks)
 			{
-				// Visible when the side shows fewer levels than the exchange publishes (ten for
-				// our products), or when the price is at or better than the worst shown level.
+				// Visible when the side shows fewer than the ten levels the exchange publishes, or the price is at or better than the worst shown level.
 				const Data::MarketByPrice64& book = _server.Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
 				const Data::SideByPrice64& side = isBid ? book.Bids : book.Asks;
 				if (side.Count() < 10)
@@ -218,8 +206,7 @@ public:
 
 	Provider::Server& Server() { return _server; }
 
-	// Test hook: kill every segment's connection without a Terminate, as a network failure
-	// would, so the reconnect path can be exercised end to end.
+	// Test hook: kill every segment's connection without a Terminate, as a network failure would, so the reconnect path can be exercised end to end.
 	void DropConnections()
 	{
 		for (std::unique_ptr<Segment>& segment : _segments)
@@ -241,14 +228,10 @@ public:
 		// Step 1: Start the message-log drain.
 		_loggerManager.Start();
 
-		// Step 2: Register the trading parties once on the Order Entry Service Gateway, so
-		// every order references the registered id instead of dragging its own definition.
-		// 0 (not configured, or registration failed) means on-demand mode.
+		// Step 2: Register the trading parties once so every order references the registered id instead of its own definition; 0 (unconfigured or failed) means on-demand mode.
 		_partyDetailsListId = RegisterParties();
 
-		// Step 3: Open every segment's venue connections: log on to the order gateway (the
-		// serving loop then shortens its receive limit so a quiet connection hands control
-		// straight back), and join the market-data channel's incremental feed.
+		// Step 3: Open every segment's connections — log on to the order gateway (a short receive limit lets a quiet connection hand control straight back) and join the incremental feed.
 		for (std::unique_ptr<Segment>& segment : _segments)
 		{
 			segment->Gateway->Connect();
@@ -329,8 +312,7 @@ public:
 	}
 
 private:
-	// The server's shared-memory identity: its directory-path name, which core groups exist
-	// (bit 0 is the admin channel; each segment adds its own), and room for every instrument.
+	// The server's shared-memory identity: directory-path name, which core groups exist (the admin channel plus each segment's), and room for every instrument.
 	static Provider::ServerHeader MakeServerHeader(const CmeServerConfig& config, const MarketSegments& marketSegments, const SecDef::SecDefFile& secdef)
 	{
 		Provider::ServerHeader header = Provider::Server::DefaultServerHeader;
@@ -342,11 +324,7 @@ private:
 		return header;
 	}
 
-	// Register the trading parties on the Order Entry Service Gateway — the dedicated CME
-	// segment that stores party lists for the firm — over a short-lived session at start-up.
-	// Returns the registered id for every trading session to reference, or 0 (= on-demand
-	// mode, a definition paired with every order) when no gateway is configured or anything
-	// fails: trading is never blocked on this step.
+	// Register the trading parties on the Order Entry Service Gateway at start-up; returns the id every session references, or 0 (on-demand, a definition per order) when unconfigured or it fails — trading is never blocked on this.
 	uint64_t RegisterParties()
 	{
 		// Step 1: Not configured means on-demand.
@@ -354,9 +332,7 @@ private:
 		if (serviceSegmentId == 0)
 			return 0;
 
-		// Step 2: Open a session to the service gateway, register, and close it again. This
-		// session is deliberately ephemeral (no session directory): nothing recoverable flows
-		// on it, and a fresh id per run keeps each registration collision-free.
+		// Step 2: Open an ephemeral session (no session directory — nothing recoverable flows, and a fresh id per run keeps registrations collision-free), register, and close it.
 		try
 		{
 			ILink3::CmeLogger& logger = _loggerManager.NewLogger(
@@ -379,10 +355,7 @@ private:
 		}
 	}
 
-	// Commit every instrument in the security-definition file — the whole universe, futures and
-	// calendar spreads alike. Instruments on a served segment carry its core group; the rest
-	// stay browsable in the catalog but route nowhere until their segment is added. Catalog
-	// order defines the instrument header ids.
+	// Commit every instrument in the security-definition file; those on a served segment carry its core group, the rest stay catalog-only until their segment is added, and catalog order defines the header ids.
 	void CommitCatalog()
 	{
 		for (const SecDef::Loaded& loaded : _secdef.Instruments())
@@ -412,8 +385,7 @@ private:
 		return nullptr;
 	}
 
-	// A freshly allocated instrument: build its order router and hand its market-data
-	// subscription to the segment's market-data thread.
+	// A freshly allocated instrument: build its order router and hand its market-data subscription to the segment's market-data thread.
 	void OnAllocateInstrument(const Provider::AllocateInstrument& allocate)
 	{
 		// Step 1: Idempotent — a re-allocation of the same instrument keeps its router.
@@ -453,9 +425,7 @@ private:
 		{
 			return _server.Context().GetOrderState(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).GetReadonlyRef();
 		};
-		// Step 3b: The order lifecycle feeds the queue tracker across the segment's ring: sent
-		// starts the pending log at the price, the acknowledgment reconciles it, partial fills
-		// shrink our size, and done frees the slot.
+		// Step 3b: The order lifecycle feeds the queue tracker across the segment's ring — sent pre-arms at the price, live reconciles, partial fills shrink our size, done frees the slot.
 		Segment* segmentPointer = segment;
 		const int32_t securityId = loaded.SecurityID;
 		const int32_t instrumentId = allocate.InstrumentId;
@@ -533,8 +503,7 @@ private:
 				if (n > 0)
 					segment.Books.OnPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(n)), Tools::Timestamp::UtcNow());
 
-				// Step 3: While any instrument awaits its snapshot, drain the snapshot feed too
-				// (otherwise it is left unread; the cyclic data ages out in the kernel harmlessly).
+				// Step 3: While any instrument awaits its snapshot, drain the snapshot feed too (else its cyclic data ages out unread in the kernel, harmlessly).
 				while (segment.Books.StaleCount() > 0)
 				{
 					const ssize_t snapshotBytes = segment.SnapshotReceiver.Recv(buffer);
@@ -546,9 +515,7 @@ private:
 		}
 	}
 
-	// The execution owner: drain the strategies' order targets, poll the gateway, and bring a
-	// dropped session back. Targets keep draining while the session is down — the routers
-	// reject them straight back, so strategies always know where they stand.
+	// The execution owner: drain order targets, poll the gateway, and bring a dropped session back — targets keep draining while it is down, the routers rejecting them straight back so strategies always know where they stand.
 	void RunExecution(Segment& segment)
 	{
 		while (_running.load(std::memory_order_relaxed))
@@ -563,14 +530,10 @@ private:
 		}
 	}
 
-	// One paced reconnect attempt for a segment whose session has dropped. On success the
-	// resumed session has already asked for everything it missed; drain that replay (bounded),
-	// re-apply the party registration, then fail any order whose send died with the old
-	// connection — the exchange never saw it, its acknowledgment would have replayed by now.
+	// One paced reconnect attempt for a dropped session: drain the bounded recovery replay, re-apply the party registration, then fail any order whose send died with the old connection (its acknowledgment would have replayed by now).
 	void MaybeReconnect(Segment& segment)
 	{
-		// Step 1: Pace the attempts (CME refuses an immediate reconnect while it still tears
-		// the old session down); the address alternation covers primary and backup.
+		// Step 1: Pace the attempts — CME refuses an immediate reconnect while it tears the old session down; the address alternation covers primary and backup.
 		const int64_t now = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 		if (now < segment.NextReconnectNanos)
 			return;
@@ -579,8 +542,7 @@ private:
 		if (!segment.Gateway->TryReconnect())
 			return;
 
-		// Step 2: The session is back: restore its settings and drain the recovery replay so
-		// working-order state is current before anything new happens.
+		// Step 2: Session back — restore its settings and drain the recovery replay so working-order state is current before anything new happens.
 		segment.Gateway->SetPartyDetailsListId(_partyDetailsListId);
 		segment.Gateway->SetReceiveTimeout(1);
 		const int64_t drainDeadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + 3'000'000'000LL;
@@ -591,10 +553,7 @@ private:
 		SweepUnacknowledged(segment);
 	}
 
-	// After a reconnect and its recovery replay, fail any order the exchange never saw: one
-	// this segment server-acked (Active) but that carries no exchange order id — an acknowledged
-	// order would have replayed its report by now. The shared order states are the record (the
-	// router keeps none), so this scans them; it is a cold reconnect path.
+	// After a reconnect's replay, fail any order the exchange never saw — server-acked (Active) but carrying no exchange order id, since an acknowledged one would have replayed by now — by scanning the shared order states (the router keeps none); a cold path.
 	void SweepUnacknowledged(Segment& segment)
 	{
 		const int32_t capacity = _server.Context().ServerHeader().GetReadonlyRef().OrdersCapacity();
@@ -621,8 +580,7 @@ private:
 			          << segment.Config.MarketSegmentID << ".\n";
 	}
 
-	// Pin the calling thread to its segment core at real-time priority; degrade loudly but
-	// keep running where the machine refuses (an unprivileged test run).
+	// Pin the calling thread to its segment core at real-time priority; degrade loudly but keep running where the machine refuses (an unprivileged test run).
 	void Pin(int32_t core)
 	{
 		try
@@ -651,8 +609,7 @@ private:
 		}
 	}
 
-	// Route one execution report to its instrument's router: the client order id it carries has
-	// the instrument id packed inside. Reports with no per-order id are only logged.
+	// Route one execution report to its instrument's router (the client order id carries the instrument id); reports with no per-order id are only logged.
 	void DispatchExecutionReport(const ILink3::FramedMessage& message)
 	{
 		uint64_t clientOrderId = 0;
@@ -671,8 +628,7 @@ private:
 	}
 };
 
-// The kernel-socket form: bring-up, certification, and ordinary network paths. Production
-// instantiates BasicCmeServer<ILink3::ZfConnection> for the kernel-bypass transport.
+// The kernel-socket form; production instantiates BasicCmeServer<ILink3::ZfConnection> for the kernel-bypass transport.
 using CmeServer = BasicCmeServer<ILink3::TcpConnection>;
 
 } // namespace Server

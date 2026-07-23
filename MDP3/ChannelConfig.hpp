@@ -24,9 +24,8 @@
 namespace Mdp3
 {
 
-// One feed of a channel: what kind it is, which of the redundant pair it is, and where to
-// listen. The type codes are CME's own: I incremental, S snapshot, N instrument replay,
-// H historical replay (TCP), SMBO/NMBO for the order-book feeds we do not use yet.
+// One feed of a channel: where to listen, tagged by CME's own type codes — I incremental,
+// S snapshot, N instrument replay, H historical replay (TCP); SMBO/NMBO order-book feeds we do not use yet.
 struct Connection
 {
 	std::string Id;         // e.g. "310IA"

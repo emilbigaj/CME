@@ -1,8 +1,6 @@
-// Proves feed arbitration against the live redundant pair, on the production configuration:
-// the A feed received by kernel bypass on one Solarflare port, the B feed on the other, and
-// the arbitrated stream checked for continuity. Healthy output shows both sides delivering
-// (whichever copy of each packet lands first), the later copies counted as duplicates, and
-// zero gaps in what comes out.
+// Proves feed arbitration against the live redundant pair: the A feed by kernel bypass on one
+// Solarflare port, the B feed on the other, the arbitrated stream checked for continuity. Healthy
+// output shows both sides delivering, later duplicate copies dropped, and zero gaps.
 //
 //   Mdp3Arb <config.xml> [channelId=310] [interfaceIpA=172.17.163.103] [interfaceIpB=172.17.163.94] [seconds=10]
 

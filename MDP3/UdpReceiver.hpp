@@ -53,8 +53,7 @@ public:
 		if (_fd < 0)
 			throw std::runtime_error(std::string("UdpReceiver: socket() failed: ") + std::strerror(errno));
 
-		// Step 3: Allow other processes to join the same group and port (the usual arrangement
-		// when several consumers or a capture tool listen alongside).
+		// Step 3: Allow other consumers or a capture tool to share the same group and port.
 		int one = 1;
 		::setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -64,8 +63,7 @@ public:
 		timeout.tv_usec = (recvTimeoutMilliseconds % 1000) * 1000;
 		::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-		// Step 5: Bind to the group address and port, so this socket only sees this group's
-		// datagrams even when another group shares the port.
+		// Step 5: Bind to the group address and port so this socket sees only this group's datagrams.
 		sockaddr_in bindAddress{};
 		bindAddress.sin_family = AF_INET;
 		bindAddress.sin_port = htons(port);
@@ -81,8 +79,7 @@ public:
 			throw std::runtime_error("UdpReceiver: bind(" + groupIp + ":" + std::to_string(port) + ") failed: " + reason);
 		}
 
-		// Step 6: Join the group on the requested interface — this is what makes the network
-		// start forwarding the feed to us.
+		// Step 6: Join the group on the requested interface, so the network forwards us the feed.
 		ip_mreq membership{};
 		membership.imr_multiaddr = bindAddress.sin_addr;
 		if (::inet_pton(AF_INET, interfaceIp.c_str(), &membership.imr_interface) != 1)
@@ -98,8 +95,7 @@ public:
 		}
 	}
 
-	// Read one datagram. Returns its byte count, or -1 if the time limit passed with nothing
-	// arriving; throws on a real error.
+	// Read one datagram: its byte count, or -1 if the receive time limit passed; throws on a real error.
 	ssize_t Recv(std::span<uint8_t> buffer)
 	{
 		// Step 1: One receive — a datagram arrives whole or not at all.

@@ -51,8 +51,7 @@ public:
 	bool Valid() const { return _header != nullptr; }
 	const PacketHeader& Header() const { return *_header; }
 
-	// Locate the next message. Returns false when the datagram is exhausted (or malformed —
-	// a size that runs past the end stops the walk rather than reading beyond the buffer).
+	// Locate the next message; false when the datagram is exhausted or a size runs past the end.
 	bool TryNext(MessageView& message)
 	{
 		// Step 1: There must be room for the size prefix and the message header.

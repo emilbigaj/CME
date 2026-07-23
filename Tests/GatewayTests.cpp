@@ -1,8 +1,6 @@
-// A live test that the gateway keeps a session alive. It connects, logs in, then polls for a
-// while and checks the session is still open at the end. CME terminates a session that stays
-// silent for two keep-alive intervals, so if the heartbeat were missing the session would be
-// gone well before the run finishes. To make that quick to see, this test asks for a 5-second
-// keep-alive interval (the minimum CME allows) and runs long enough to cross several of them.
+// A live test that the gateway's heartbeat keeps a session alive: connect, log in, poll for a
+// while, and check the session is still open at the end. CME drops a session silent for two
+// keep-alive intervals, so this asks for the shortest keep-alive (5s) and runs across several.
 //
 //   ILink3Gateway <settings.json> [marketSegmentId = 99] [seconds = 20]
 

@@ -1,7 +1,7 @@
-// Live decode of one market-data feed: joins a feed, walks every datagram's messages, prints
-// the first few in full (decoded to JSON, repeating groups included), then keeps a tally. The
-// summary shows which message kinds the channel actually publishes, and whether the packet
-// sequence ran gap-free — the two facts the book builder needs to be sure of the walker.
+// Live decode of one market-data feed: joins it, walks every datagram's messages, prints the
+// first few in full (JSON, repeating groups included), then tallies the rest. The summary shows
+// which message kinds the channel publishes and whether the packet sequence ran gap-free — the
+// two facts the book builder needs to trust the walker.
 //
 //   Mdp3Dump <config.xml> [channelId=310] [feed=IA] [interfaceIp=10.210.19.34] [seconds=10]
 
@@ -69,8 +69,7 @@ int main(int argc, char** argv)
 			if (!walker.Valid())
 				continue;
 
-			// Step 4: Sequence bookkeeping (the snapshot feed restarts per cycle; count only
-			// backward-free forward gaps).
+			// Step 4: Sequence bookkeeping — count forward gaps only (the snapshot feed restarts per cycle).
 			const uint32_t seqNum = walker.Header().MsgSeqNum;
 			if (packets > 0 && seqNum > nextSeqNum) ++gaps;
 			nextSeqNum = seqNum + 1;

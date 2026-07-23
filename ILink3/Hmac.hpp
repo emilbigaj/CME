@@ -1,22 +1,14 @@
 #pragma once
 
-// Signs the two iLink 3 logon messages (Negotiate and Establish) so the exchange accepts
-// the connection. CME hands each customer a secret key; we prove we hold it by attaching a
-// signature computed from the message contents and that key. A wrong signature is the most
-// common reason a first connection is rejected, so this file is small, self-contained, and
-// exercised by known-answer tests before it ever touches the network.
+// Signs the two iLink 3 logon messages (Negotiate and Establish) so the exchange accepts the
+// connection: CME hands each customer a secret key, and we prove we hold it with a signature over
+// the message contents. A wrong signature is the most common first-connection rejection, so this
+// file is small, self-contained, and covered by known-answer tests before it touches the network.
 //
-// The recipe, straight from CME's session-layer specification:
-//   Step 1: Build the "canonical message" — the signed field values joined by newline
-//           characters, in a fixed order, with no trailing newline.
-//              Negotiate : RequestTimestamp, UUID, Session, Firm
-//              Establish : the same four, then TradingSystemName, TradingSystemVersion,
-//                          TradingSystemVendor, NextSeqNo, KeepAliveInterval
-//   Step 2: Decode the secret key. CME delivers it in the url-safe base64 alphabet, so it
-//           must be decoded back to raw bytes before use.
-//   Step 3: Sign — the signature is a hashed authentication code (the SHA-256 variant) of
-//           the canonical message under the decoded key, a raw 32-byte value that goes
-//           into the message's signature field.
+// The recipe from CME's session-layer specification: join the signed field values by newlines in a
+// fixed order with no trailing newline (the canonical message), decode the url-safe base64 secret
+// key to raw bytes, then sign the canonical message under the key with SHA-256, yielding the raw
+// 32-byte authentication code that goes into the signature field.
 
 #include "ILink3Config.hpp"   // TradingSystemConfig
 
@@ -34,9 +26,8 @@
 namespace ILink3
 {
 
-// Collection of pure signing helpers — no state, so every method is static. Together they
-// turn a set of logon field values plus the account's secret key into the 32-byte signature
-// the exchange checks. Split out from the message encoder so it can be tested in isolation.
+// Pure signing helpers, all static: they turn logon field values plus the account's secret key
+// into the 32-byte signature the exchange checks. Split from the encoder to be tested in isolation.
 class Hmac
 {
 public:
@@ -56,8 +47,7 @@ public:
 		std::vector<uint8_t> out;
 		out.reserve(text.size() * 3 / 4 + 1);
 
-		// Step 3: Walk the text, shifting each character's 6 bits into an accumulator and
-		// emitting a byte whenever at least 8 bits have piled up.
+		// Step 3: Shift each character's 6 bits into an accumulator, emitting a byte per 8 bits piled up.
 		uint32_t accumulator = 0;
 		int32_t bits = 0;
 		for (char c : text)
@@ -157,8 +147,7 @@ private:
 		if (c == '_')
 			return 63;
 
-		// Step 2: The two standard-base64 symbols ('+' and '/') and anything else are
-		// rejected — accepting them would decode to a wrong key and an unexplained rejection.
+		// Step 2: Reject standard-base64 '+' and '/' and anything else — they would decode to a wrong key.
 		throw std::invalid_argument(std::string("Hmac::Base64UrlDecode: invalid character '") + c + "'");
 	}
 };

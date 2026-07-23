@@ -1,9 +1,7 @@
-// Diagnostic: log in once, then send several PartyDetailsDefinitionRequests with different
-// party ids to see which values CME accepts. On a trading gateway only id 0 (on-demand) is
-// accepted — every non-zero id is rejected "out of range" by design, because registration
-// under a non-zero id belongs on the Order Entry Service Gateway (market segment 12), whose
-// stored lists trading sessions then reference. Point this at either kind of segment to
-// confirm that behavior. No trading.
+// Diagnostic: log in, then send PartyDetailsDefinitionRequests with different party ids to see
+// which CME accepts. On a trading gateway only id 0 (on-demand) is accepted; every non-zero id is
+// rejected "out of range" by design, since registration under a non-zero id belongs on the Order
+// Entry Service Gateway (market segment 12). Point this at either segment to confirm. No trading.
 //
 //   ILink3ProbeParty <settings.json> [marketSegmentId = 99]
 

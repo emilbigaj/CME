@@ -1,8 +1,7 @@
-// A live book for one instrument: looks the instrument up in the security definitions (its
-// market-data channel and price scale), joins that channel's incremental feed, runs the book
-// builder, and applies its update ticks to a real server-side book — printing the top of book
-// as it moves, and every trade. This is the whole market-data path short of the trading
-// server: feed -> packet walker -> book builder -> market-by-price book.
+// A live book for one instrument: looks it up in the security definitions (its market-data
+// channel and price scale), joins the incremental feed, runs the book builder, and applies its
+// ticks to a real server-side book, printing the top as it moves and every trade — the whole
+// market-data path short of the trading server: feed -> packet walker -> book builder -> book.
 //
 //   Mdp3Book <config.xml> <secdef.dat> <securityId> [interfaceIp=10.210.19.34] [seconds=20]
 

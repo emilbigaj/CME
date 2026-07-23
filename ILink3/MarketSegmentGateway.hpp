@@ -1,19 +1,16 @@
 #pragma once
 
-// One connection to one CME market-segment gateway, from logon to logoff. It ties together
-// the three things a live session needs: the network connection, the logger that records
-// every message, and the session state (the session id, the sequence numbers, and the
-// keep-alive clock). One thread owns a gateway and drives it: it connects, logs in, then
-// calls Poll() in a loop. The class is a template on its connection type — the kernel-socket
-// TcpConnection for bring-up and certification, the kernel-bypass ZfConnection in production
-// — with identical behavior above the transport and no indirection between them; the plain
-// MarketSegmentGateway name is the kernel-socket form.
+// One connection to one CME market-segment gateway, from logon to logoff. It ties together what
+// a live session needs — the network connection, the logger that records every message, and the
+// session state (session id, sequence numbers, keep-alive clock) — and one thread owns it:
+// connect, log in, then call Poll() in a loop. The class is a template on its connection type
+// (kernel-socket TcpConnection for bring-up and certification, kernel-bypass ZfConnection in
+// production), identical above the transport; the plain MarketSegmentGateway is the socket form.
 //
-// The session state is kept directly in this class rather than a separate object, because it
-// is meaningless without the connection it rides on. Given a session directory the state is
-// also persistent: CME expects one session id per trading week, so a restart resumes the
-// same session — sequence counters carry on, and messages CME published while we were away
-// (an order cancelled on disconnect, say) are recovered by retransmission at logon.
+// The session state lives in this class rather than a separate object, being meaningless without
+// the connection it rides on. Given a session directory it is also persistent: CME expects one
+// session id per trading week, so a restart resumes the same session — counters carry on, and
+// messages CME published while we were away are recovered by retransmission at logon.
 
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"
@@ -67,17 +64,14 @@ template <typename Connection> class BasicMarketSegmentGateway
 	uint32_t _reconnectAttempts = 0;    // alternates the primary/backup address across attempts
 	uint64_t _nextOrderRequestId = 1;   // session-unique order-request ids for every router on this session
 
-	// CME serves at most this many messages per retransmit request, one request in flight at
-	// a time — a bigger gap recovers as consecutive batches.
+	// CME serves at most this many messages per retransmit request, one in flight; a bigger gap recovers as consecutive batches.
 	static constexpr uint32_t RetransmitBatchLimit = 2500;
 
 	// The most held-back bytes a recovery may accumulate before it is abandoned for liveness.
 	static constexpr size_t HoldbackLimitBytes = 1 << 20;
 	uint32_t _establishRejects = 0;     // consecutive Establish rejections of the resumed session
 
-	// A resumed session is discarded only after this many consecutive Establish rejections:
-	// the common cause is CME still holding the dropped connection (the session is fine and a
-	// retry succeeds), and discarding early abandons the recovery replay queued on it.
+	// Discard a resumed session only after this many consecutive Establish rejections: the usual cause is CME still holding the dropped connection, and discarding early abandons the recovery replay queued on it.
 	static constexpr uint32_t DiscardSessionAfterRejects = 5;
 	int64_t _lastSendNanos = 0;         // when we last sent anything, for the keep-alive clock
 	SessionStore _sessionStore;         // when open, the session id and counters survive restarts
@@ -88,20 +82,14 @@ template <typename Connection> class BasicMarketSegmentGateway
 	size_t _consumed = 0;               // how far into _recvBuffer we have already framed
 	std::array<uint8_t, 8192> _chunk{};
 
-	// New messages that arrived while a recovery replay was still running, kept whole and in
-	// arrival order so the owner sees everything in sequence order: replays first, then
-	// these. Only ever touched during a recovery — empty otherwise.
+	// New messages that arrived mid-recovery, kept whole and in arrival order so the owner sees sequence order (replays first, then these); only touched during a recovery.
 	std::vector<uint8_t> _holdback;
 
 public:
-	// Called for each received business message (execution reports and the like). Session-layer
-	// messages are handled internally and never reach here. Wired to the order side later.
+	// Called for each received business message; session-layer messages are handled internally and never reach here.
 	std::function<void(const FramedMessage&)> OnBusinessMessage;
 
-	// Build a gateway for one market segment. Looks up that segment's addresses in the config.
-	// A session directory makes the session persistent: the week's id and sequence counters
-	// live in a file there, so a restart resumes the same session and recovers what it missed.
-	// Without one (the default) every logon starts a fresh session.
+	// Build a gateway for one market segment; a session directory makes it persistent (a restart resumes the same session), otherwise every logon starts fresh.
 	BasicMarketSegmentGateway(const ILink3Config& config, int32_t marketSegmentId, CmeLogger* logger, bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
 		: _config(config), _useSecondary(useSecondary), _logger(logger)
 	{
@@ -123,8 +111,7 @@ public:
 	int32_t MarketSegmentId() const { return _segment.MarketSegmentID; }
 	uint64_t Uuid() const { return _uuid; }
 
-	// Shorten the receive time limit once logged on, so a serving loop that alternates between
-	// this gateway and other work is never stalled by a quiet connection.
+	// Shorten the receive time limit once logged on, so a quiet connection never stalls a loop serving this gateway alongside other work.
 	void SetReceiveTimeout(int milliseconds) { _connection.SetReceiveTimeout(milliseconds); }
 
 	// Open the network connection to this segment's gateway (primary or backup).
@@ -133,22 +120,15 @@ public:
 		// Step 1: Pick the primary or backup address for this segment.
 		const std::string ip = _useSecondary ? _segment.SecondaryIPAddress : _segment.PrimaryIPAddress;
 
-		// Step 2: Connect with a short receive timeout, so Poll() returns promptly to service
-		// the keep-alive clock even when no data is arriving.
+		// Step 2: Connect with a short receive timeout, so Poll() returns promptly to service the keep-alive clock even when idle.
 		_connection.Connect(ip, _config.Port, /*recvTimeoutSeconds*/ 1);
 		_state = SessionState::Connected;
 	}
 
-	// Log in. A persistent gateway resumes the trading week's session — same id, sequence
-	// counters carrying on — which is what CME expects between weekly resets: Negotiate is
-	// sent only the first time an id is used, and after the EstablishmentAck any messages CME
-	// published while we were away are asked for again. An ephemeral gateway (no session
-	// directory) starts a fresh session every time. Returns true once the sequenced session
-	// is open.
+	// Log in: a persistent gateway resumes the week's session (Negotiate only on first use of an id, then recovery after the EstablishmentAck), an ephemeral one starts fresh. True once the sequenced session is open.
 	bool Logon()
 	{
-		// Step 1: Adopt the session identity: the stored one when it belongs to this trading
-		// week, a fresh one otherwise (both streams from 1). Party registration is per run.
+		// Step 1: Adopt the session identity: the stored one if it belongs to this trading week, else a fresh one (both streams from 1). Party registration is per run.
 		const bool resuming = _sessionStore.IsOpen() && _sessionStore.SameWeek() && _sessionStore.State().Uuid != 0;
 		if (resuming)
 		{
@@ -174,9 +154,7 @@ public:
 		_batchEnd = 0;
 		_holdback.clear();
 
-		// Step 2: Negotiate — but only once per session id: a resumed id that CME already
-		// confirmed skips straight to Establish. If our record says unconfirmed yet CME
-		// disagrees (a crash between its answer and our note of it), carry on to Establish.
+		// Step 2: Negotiate only once per session id: a resumed id CME already confirmed skips straight to Establish, and a reject on a resume (already negotiated) also carries on.
 		FramedMessage message{};
 		if (!resuming || _sessionStore.State().Negotiated == 0)
 		{
@@ -200,11 +178,7 @@ public:
 			}
 		}
 
-		// Step 3: Send Establish carrying our next outbound number and require an
-		// EstablishmentAck. A rejected resume is retried on the SAME session — the reject's
-		// commonest cause is CME still holding the dropped connection, and the recovery replay
-		// is queued on that session; only a persistent string of rejections means it is truly
-		// gone, and only then is it discarded for a fresh start.
+		// Step 3: Send Establish carrying our next outbound number and require an EstablishmentAck; a rejected resume is retried on the SAME session and discarded only after a persistent run of rejections.
 		SendFramed(EncodeEstablish(_config, _uuid, RequestTimestampNow(), _outboundSeqNo, _sendBuffer));
 		if (!ReceiveMessage(message))
 			return false;
@@ -224,11 +198,7 @@ public:
 		}
 		_establishRejects = 0;
 
-		// Step 4: Session is open (the keep-alive clock starts from this last send). The ack
-		// names CME's next outbound number; on a resume, anything between our counter and it
-		// was published while we were away — ask for all of it again, batch by batch. The
-		// recovered copies replay their original numbers, so the live counter jumps ahead to
-		// the ack's now, and replays are recognized by their lower numbers.
+		// Step 4: Session is open; on a resume, anything between our counter and the ack's next-outbound was published while away, so ask for it back batch by batch (the live counter jumps to the ack, replays keep their lower numbers).
 		_state = SessionState::Established;
 		const EstablishmentAck* ack = message.As<EstablishmentAck>();
 		if (resuming && ack->NextSeqNo > _inboundSeqNo)
@@ -247,24 +217,13 @@ public:
 	// Non-zero once a registered party id is in effect; 0 means on-demand mode.
 	uint64_t PartyDetailsListId() const { return _partyDetailsListId; }
 
-	// Claim the next order-request id: unique across every order and router on this session
-	// (2422 is echoed on every response, so it cannot be the per-order revision; each router
-	// keeps its own memory of what its requests asked for).
+	// Claim the next order-request id, unique across every order and router on this session (echoed on every response, so it is not the per-order revision).
 	uint64_t NextOrderRequestId() { return _nextOrderRequestId++; }
 
-	// Adopt a party id registered elsewhere (on the Order Entry Service Gateway), so every
-	// order this session sends references it instead of dragging its own definition.
+	// Adopt a party id registered elsewhere, so every order this session sends references it instead of dragging its own definition.
 	void SetPartyDetailsListId(uint64_t partyDetailsListId) { _partyDetailsListId = partyDetailsListId; }
 
-	// Register the trading parties under a fresh id. Meant for a session opened to the Order
-	// Entry Service Gateway (the dedicated CME segment that stores party lists for the firm) —
-	// a trading gateway only accepts id 0, so registration attempted there is always rejected.
-	// The id is minted at the moment of registration, deliberately independent of the session
-	// id: session ids persist for the trading week, and a re-registration must never collide
-	// with a list CME still holds from an earlier run. On success trading sessions adopt the
-	// id via SetPartyDetailsListId; any reply other than an accepted
-	// PartyDetailsDefinitionRequestAck (a rejected status, a business reject, or silence)
-	// leaves this session at id 0 and returns false.
+	// Register the trading parties under a freshly minted id (independent of the session id, so a re-registration never collides with a list CME still holds); only the Order Entry Service Gateway accepts this, trading gateways demand id 0. False on any non-accepting reply.
 	bool RegisterPartyDetails()
 	{
 		// Step 1: Only meaningful on an open session.
@@ -278,8 +237,7 @@ public:
 		PersistSequences();
 		SendFramed(length);
 
-		// Step 3: Wait for the reply, letting session-layer messages pass: a heartbeat is
-		// skipped, a terminate closes the session and gives up.
+		// Step 3: Wait for the reply, skipping heartbeats; a terminate closes the session and gives up.
 		FramedMessage message{};
 		for (int attempt = 0; attempt < 5; ++attempt)
 		{
@@ -299,8 +257,7 @@ public:
 			break;
 		}
 
-		// Step 4: Nothing but heartbeats means no reply; otherwise what came back is a
-		// sequenced business message — count it.
+		// Step 4: Nothing but heartbeats means no reply; otherwise count the sequenced business message that came back.
 		if (message.TemplateId == Sequence::TemplateId)
 		{
 			std::cout << "Party registration: no reply; staying on-demand.\n";
@@ -327,9 +284,7 @@ public:
 		return false;
 	}
 
-	// Diagnostic: send one PartyDetailsDefinitionRequest with an explicit party id (0 allowed)
-	// and print CME's reply, to probe which id values the session accepts. Returns the reply's
-	// template id (0 if none arrived).
+	// Diagnostic: send one PartyDetailsDefinitionRequest with an explicit party id and print CME's reply, to probe which id values the session accepts. Returns the reply's template id (0 if none).
 	uint16_t ProbePartyDetails(uint64_t reqId)
 	{
 		// Step 1: Only meaningful on an open session.
@@ -352,21 +307,14 @@ public:
 		return message.TemplateId;
 	}
 
-	// Send one order-management message — a new order, a cancel, or a replace, which share the
-	// party id, sequence, and send-time fields stamped here. A pre-registered session sends
-	// just the message referencing its registered party id; an on-demand session pairs it with
-	// a PartyDetailsDefinitionRequest carrying the parties (id 0) sent immediately before it,
-	// which CME applies to what follows. The caller fills only the order details; the gateway
-	// stamps the party id, sequence number, and send time. Returns false if the session is not
-	// open (or the send found the connection dead).
+	// Send one order-management message (new, cancel, or replace); the caller fills the order details and the gateway stamps the party id, sequence, and send time. An on-demand session first sends a PartyDetailsDefinitionRequest (id 0) that CME applies to what follows. False if the session is not open.
 	template <typename Message> bool SendOrder(Message message)
 	{
 		// Step 1: Only send on an open session.
 		if (_state != SessionState::Established)
 			return false;
 
-		// Step 2: On-demand only: define the parties for this message (id 0) as its own
-		// message, sent immediately before it.
+		// Step 2: On-demand only: define the parties for this message (id 0) as its own message, sent immediately before it.
 		if (_partyDetailsListId == 0)
 		{
 			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
@@ -375,8 +323,7 @@ public:
 			SendFramed(partyLength);
 		}
 
-		// Step 3: Stamp the fields the gateway owns — party id, this message's sequence number,
-		// and send time — then frame and send.
+		// Step 3: Stamp the fields the gateway owns — party id, sequence number, send time — then frame and send.
 		message.PartyDetailsListReqID = _partyDetailsListId;
 		message.SeqNum = _outboundSeqNo;
 		message.SendingTimeEpoch = static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
@@ -387,9 +334,7 @@ public:
 		return _state == SessionState::Established;   // false when the send found the connection dead
 	}
 
-	// One service pass, called in a loop by the owning thread: take in whatever has arrived,
-	// then send a heartbeat if we have been silent too long. A dropped session has nothing to
-	// service — the owner's reconnect path is in charge until it is back.
+	// One service pass, called in a loop by the owning thread: take in whatever arrived, then heartbeat if silent too long. A dropped session is left to the owner's reconnect path.
 	void Poll()
 	{
 		// Step 1: Nothing to do without a connection.
@@ -421,10 +366,7 @@ public:
 		_state = SessionState::Disconnected;
 	}
 
-	// One reconnect attempt for a dropped session: alternate between the primary and backup
-	// gateway addresses and log in again. A persistent gateway resumes the week's session and
-	// recovers what it missed; the owner paces the attempts. Returns true once the session is
-	// open again.
+	// One reconnect attempt for a dropped session: alternate primary/backup addresses and log in again (a persistent gateway resumes the week's session); the owner paces the attempts. True once open again.
 	bool TryReconnect()
 	{
 		// Step 1: Nothing to do on a live session; otherwise start from a clean connection.
@@ -432,8 +374,7 @@ public:
 			return true;
 		MarkConnectionDead();
 
-		// Step 2: Pick the address: the configured preference first, the other side on every
-		// second attempt (when a backup exists).
+		// Step 2: Pick the address: the configured preference first, the other side on every second attempt (when a backup exists).
 		bool secondary = _useSecondary;
 		if (!_segment.SecondaryIPAddress.empty() && (_reconnectAttempts % 2) == 1)
 			secondary = !secondary;
@@ -464,9 +405,7 @@ public:
 	// True while a resume's recovery is still owed messages (drains via Poll).
 	bool RecoveryOutstanding() const { return _batchEnd != 0; }
 
-	// Test hook: kill the connection without a Terminate, exactly as a network failure would,
-	// so the reconnect path can be exercised. May be called from another thread; the owning
-	// thread's next receive fails and lands in the same dead-connection handling.
+	// Test hook: kill the connection without a Terminate, as a network failure would, so the reconnect path can be exercised. Safe from another thread; the owner's next receive fails into the same dead-connection handling.
 	void DropConnection()
 	{
 		_connection.Close();
@@ -474,13 +413,10 @@ public:
 	}
 
 private:
-	// Send a framed message (already written into _sendBuffer) and log it strictly after the
-	// send returns. Also restarts the keep-alive clock, since any send counts as activity.
+	// Send a framed message (already in _sendBuffer), log it strictly after the send returns, and restart the keep-alive clock since any send counts as activity.
 	void SendFramed(size_t length)
 	{
-		// Step 1: Hand the bytes to the connection. A dead connection surfaces here: mark the
-		// session down for the owner's reconnect path. The sequence counters were persisted
-		// ahead of this write, so an unsent message resolves as a benign gap after reconnect.
+		// Step 1: Hand the bytes to the connection; a dead one surfaces here and marks the session down (counters were persisted ahead of this write, so an unsent message resolves as a benign gap).
 		try
 		{
 			_connection.SendAll(std::span<const uint8_t>(_sendBuffer.data(), length));
@@ -501,12 +437,10 @@ private:
 		_lastSendNanos = stamp;
 	}
 
-	// Read once (bounded by the short receive timeout) and dispatch every complete message that
-	// is now buffered. Does not block waiting for a specific message.
+	// Read once (bounded by the short receive timeout) and dispatch every complete message now buffered; never blocks for a specific message.
 	void ReceiveAvailable()
 	{
-		// Step 1: One read. A timeout (-1) just means nothing arrived this pass; a peer close
-		// or a read error means the connection is gone.
+		// Step 1: One read. A timeout (-1) means nothing arrived this pass; a peer close or a read error means the connection is gone.
 		ssize_t n;
 		try
 		{
@@ -544,8 +478,7 @@ private:
 		}
 	}
 
-	// Send a heartbeat if the keep-alive interval (less a safety margin) has elapsed since our
-	// last send. CME terminates a session that stays silent for two intervals.
+	// Send a heartbeat once half the keep-alive interval has elapsed since our last send; CME terminates a session silent for two intervals.
 	void MaybeSendKeepAlive()
 	{
 		// Step 1: Only meaningful once the session is open.
@@ -565,9 +498,7 @@ private:
 		SendFramed(EncodeSequence(_uuid, _outboundSeqNo, _sendBuffer));
 	}
 
-	// The connection is gone: close it, mark the session down, and throw away any half
-	// received bytes — a partial message from the dead connection must never be framed
-	// against the next one.
+	// The connection is gone: close it, mark the session down, and drop any half-received bytes so a partial from the dead connection never frames against the next one.
 	void MarkConnectionDead()
 	{
 		_connection.Close();
@@ -576,8 +507,7 @@ private:
 		_consumed = 0;
 	}
 
-	// Ask for the next slice of the missed messages, or note the recovery complete. CME
-	// serves one bounded request at a time; the last message of each batch triggers the next.
+	// Ask for the next slice of missed messages, or finish the recovery; CME serves one bounded request at a time, so each batch's last message triggers the next.
 	void RequestNextRetransmitBatch()
 	{
 		if (_recoverNextFrom >= _recoverEnd)
@@ -593,8 +523,7 @@ private:
 		_recoverNextFrom = _batchEnd;
 	}
 
-	// Deliver the new messages that waited behind the recovery — oldest first, counted and
-	// persisted one by one, exactly as if they had just arrived.
+	// Deliver the new messages that waited behind the recovery — oldest first, counted and persisted one by one, as if they had just arrived.
 	void FlushHoldback()
 	{
 		size_t consumed = 0;
@@ -610,8 +539,7 @@ private:
 		_holdback.clear();
 	}
 
-	// Give up on the rest of the replay: mark nothing more to recover, close the batch, and
-	// release everything that waited behind it.
+	// Give up on the rest of the replay: nothing more to recover, close the batch, release everything held behind it.
 	void AbandonRecovery()
 	{
 		_recoverNextFrom = _recoverEnd;
@@ -619,10 +547,7 @@ private:
 		FlushHoldback();
 	}
 
-	// Mirror the sequence counters into the persistent store. Callers advance a counter and
-	// persist BEFORE the message it numbers reaches the wire: the stored value can then only
-	// ever run ahead of what CME saw, and a crash replays as a benign gap (which NotApplied
-	// resolves) instead of a duplicated sequence number (which kills the session).
+	// Mirror the sequence counters into the persistent store; callers persist BEFORE the message reaches the wire, so a crash replays as a benign gap (NotApplied resolves it) rather than a duplicate number that kills the session.
 	void PersistSequences()
 	{
 		if (!_sessionStore.IsOpen())
@@ -631,17 +556,14 @@ private:
 		_sessionStore.State().InboundSeqNo = _inboundSeqNo;
 	}
 
-	// Handle one received message by its kind: session-layer messages are dealt with here;
-	// business messages go to the callback.
+	// Handle one received message by its kind: session-layer here, business messages to the callback.
 	void Dispatch(const FramedMessage& message)
 	{
 		switch (message.TemplateId)
 		{
 			case Sequence::TemplateId:
 			{
-				// CME's own heartbeat. If it says a keep-alive interval lapsed, it has not heard
-				// from us — answer immediately. (A gap between its next-outbound and what we have
-				// seen would trigger a retransmission request here; not handled yet.)
+				// CME's own heartbeat; a lapsed keep-alive interval means it has not heard from us, so answer at once.
 				const Sequence* sequence = message.As<Sequence>();
 				if (sequence->KeepAliveIntervalLapsed == KeepAliveLapsed::Lapsed)
 					SendKeepAlive();
@@ -656,18 +578,14 @@ private:
 			}
 			case NotApplied::TemplateId:
 			{
-				// CME saw a gap in OUR numbering (messages recorded as sent that never made
-				// the wire, e.g. across a crash). Business messages are never re-sent — a
-				// Sequence carrying our current next number tells CME to accept the gap.
+				// CME saw a gap in OUR numbering (messages recorded as sent that never reached the wire); we never re-send, so a Sequence with our current next number tells CME to accept the gap.
 				std::cout << "CME NotApplied (filling the gap): " << message.As<NotApplied>()->ToString() << "\n";
 				SendKeepAlive();
 				break;
 			}
 			case Retransmission::TemplateId:
 			{
-				// CME granting a retransmit request; the recovered messages follow. The grant
-				// is authoritative about what will actually replay — a short grant (messages
-				// no longer available) would otherwise leave the batch waiting forever.
+				// CME granting a retransmit request (recovered messages follow); the grant is authoritative about what will actually replay, so a short grant shrinks the batch rather than waiting forever.
 				const Retransmission* grant = message.As<Retransmission>();
 				std::cout << "CME Retransmission: " << grant->ToString() << "\n";
 				const uint32_t grantEnd = grant->FromSeqNo + grant->MsgCount;
@@ -691,13 +609,7 @@ private:
 			}
 			default:
 			{
-				// A business message (execution report and the like). Every one begins with
-				// its own number, so a recovery replay (below the resume point) is told apart
-				// from new flow exactly. The owner sees everything in sequence order: replays
-				// deliver at once (they are the oldest, and are never counted — the live
-				// counter jumped past them at logon; the one finishing a batch asks for the
-				// next); new messages landing mid-recovery wait their turn in the holdback,
-				// uncounted until delivered, so a crash re-recovers rather than loses them.
+				// A business message. Its leading number tells a recovery replay (below the resume point) from new flow: replays deliver at once and are never counted (the counter jumped past them at logon), the one finishing a batch asks for the next, and new messages landing mid-recovery wait uncounted in the holdback so a crash re-recovers them.
 				uint32_t sequenceNumber = 0;
 				std::memcpy(&sequenceNumber, message.Body, sizeof(sequenceNumber));
 				if (_replayBelowSeq != 0 && sequenceNumber < _replayBelowSeq)
@@ -712,8 +624,7 @@ private:
 					const uint8_t* frame = message.Body - MessagePrefixLength;
 					_holdback.insert(_holdback.end(), frame, frame + message.TotalLength);
 
-					// Liveness valve: a recovery CME never finishes must not dam the flow
-					// forever. Give up on ordering, loudly, rather than starve the owner.
+					// Liveness valve: a recovery CME never finishes must not dam the flow forever, so give up on ordering rather than starve the owner.
 					if (_holdback.size() > HoldbackLimitBytes)
 					{
 						std::cout << "Recovery stalled with " << _holdback.size()
@@ -782,8 +693,7 @@ private:
 	}
 };
 
-// The kernel-socket form: bring-up, certification, and every environment reached over an
-// ordinary network path.
+// The kernel-socket form: bring-up, certification, and every environment reached over an ordinary network path.
 using MarketSegmentGateway = BasicMarketSegmentGateway<TcpConnection>;
 
 } // namespace ILink3

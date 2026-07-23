@@ -1,7 +1,6 @@
-// A live test that sends one real order and shows CME's response. It looks the instrument up in
-// the security-definition file to get its market segment and today's price band, logs in to that
-// segment, and sends a Limit buy priced just above the day's low limit — a valid price far below
-// the market, so the order rests rather than fills. It then polls for the execution report.
+// A live test that sends one real order and shows CME's response. It looks the instrument up in the
+// security-definition file for its market segment and price band, logs in to that segment, sends a
+// Limit buy priced below the market so the order rests rather than fills, then polls for the reply.
 //
 //   ILink3Order <settings.json> <secdef.dat> <securityId>
 
@@ -42,9 +41,7 @@ int main(int argc, char** argv)
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
 		const double tickSize = instrument->Header.AsInstrumentHeader().TickSize;
-		// A resting buy a few ticks below the prior-settle anchor: close enough to sit inside CME's
-		// dynamic price band (which is far tighter than the day's static limits), but below the
-		// market so it rests rather than fills.
+		// A resting buy a few ticks below the prior-settle anchor: inside CME's tight dynamic price band, but below the market so it rests rather than fills.
 		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 		const double priceDisplay = (std::floor(anchor / tickSize) - 4.0) * tickSize;
@@ -63,9 +60,7 @@ int main(int argc, char** argv)
 			ILink3::CmeLoggerManager::LogDirectory("/mnt/S", config.Environment, marketSegmentId), marketSegmentId);
 		loggerManager.Start();
 
-		// Step 3: Register the parties on the Order Entry Service Gateway if one is configured,
-		// so the order can reference the registered id instead of a paired definition. Any
-		// failure leaves the id at 0 and the order falls back to on-demand.
+		// Step 3: Register the parties on the Service Gateway if configured, so the order references the registered id; on any failure the id stays 0 and the order falls back to on-demand.
 		uint64_t partyDetailsListId = 0;
 		if (config.ServiceGatewayMarketSegmentID != 0)
 		{
@@ -100,9 +95,7 @@ int main(int argc, char** argv)
 		std::cout << "Session established. Sending a NewOrderSingle ("
 		          << (partyDetailsListId != 0 ? "registered parties" : "on-demand parties") << ")...\n";
 
-		// Step 6: Send one Limit buy of 1 lot at the resting price. In registered mode the order
-		// alone goes out referencing the id; on-demand pairs it with a definition (id 0). The
-		// caller supplies the desk sender id and location from config.
+		// Step 6: Send one Limit buy of 1 lot at the resting price; registered mode sends the order alone referencing the id, on-demand pairs it with a definition (id 0).
 		ILink3::NewOrderSingle order = ILink3::NewLimitOrder( securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa,
 			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.Operator,
 			/*partyDetailsListReqId*/ 0, /*orderRequestId*/ 1, /*location*/ config.Parties.Location);

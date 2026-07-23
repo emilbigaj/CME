@@ -2,29 +2,20 @@
 
 // Tracks the queue position of our own working orders — how many contracts rest ahead of each
 // at its price — from the order-level events of the market-data feed. One tracker per channel,
-// driven by the same market-data thread as the book builder; the answer is published as each
-// order's quantity-ahead, the exchange-owned field the strategies read.
+// driven by the market-data thread; the answer is published as each order's quantity-ahead, the
+// field the strategies read. First-in-first-out matching makes this tractable with almost no
+// state: everything at the level when our order arrives is ahead of it, later arrivals join
+// behind, so the set ahead is frozen when we join and only shrinks. A delete carries the dying
+// order's quantity and its priority tells us front or behind; no other order is stored.
 //
-// The exchange matches first-in-first-out, which makes the position tractable with almost no
-// state. Everything at the level when our order arrives is ahead of it; every later arrival
-// joins behind (a modify that gains size or moves price re-queues at the back); so the set
-// ahead of us is frozen the moment we join and only ever shrinks. Departures name themselves:
-// a delete carries the dying order's quantity, and its priority tells us front or behind with
-// one compare. No other order is ever stored.
-//
-// The order-entry acknowledgment usually arrives AFTER the feed has already shown our order,
-// so arming happens in two phases: at send time the price is marked pending and a small log
-// records what happens there; the acknowledgment then names our exchange order id, the log is
-// searched for our own arrival — which fixes our priority and the exact amount ahead — and the
-// entries after it are replayed. When the feed carries no order detail (some environments), the
-// tracker falls back to an estimate: trades reduce the front exactly, cancellations reduce it
-// in proportion.
-//
-// An order resting below the visible window cannot be seeded — the aggregated feed says
-// nothing about its level — so it publishes "unknown" (never zero, which would falsely claim
-// the front). Meanwhile the net quantity joining behind it is counted exactly, and the moment
-// the market approaches and the level enters the window, its published total fixes the
-// position: ahead = total − ours − behind. From then on it is exact.
+// The acknowledgment usually arrives after the feed has shown our order, so arming is two-phase:
+// at send time the price is marked pending and a small log records events there; the
+// acknowledgment names our exchange order id, the log is searched for our own arrival (fixing
+// priority and the amount ahead) and later entries replayed. When the feed carries no order
+// detail, an estimate takes over: trades reduce the front exactly, cancellations in proportion.
+// An order resting below the visible window cannot be seeded, so it publishes "unknown" while
+// the net quantity joining behind is counted exactly; when the level enters the window its total
+// fixes the position (ahead = total − ours − behind) and it is exact from then on.
 
 #include "Mdp3Sbe.hpp"
 #include "Timestamp.hpp"
@@ -42,8 +33,7 @@ public:
 	// Published while an order's position cannot be known (resting below the visible window).
 	static constexpr int32_t UnknownQuantityAhead = -1;
 
-	// The order lifecycle commands the execution thread sends across (single producer, single
-	// consumer; the market-data thread applies them between packets).
+	// The order lifecycle commands the execution thread sends across; the market-data thread applies them between packets (single producer, single consumer).
 	enum class CommandKind : uint8_t
 	{
 		PreArm = 1,       // order (or replace) sent: start logging at its price
@@ -64,9 +54,8 @@ public:
 		uint64_t ExchangeOrderID = 0;    // Arm only
 	};
 
-	// Wired by the owner: the authoritative book's level total (this thread writes that book,
-	// so reading it here is consistent); whether a price is inside the visible window; and the
-	// publisher for a changed quantity-ahead.
+	// Wired by the owner: the book's level total (same thread writes it, so reading it here is
+	// consistent), whether a price is inside the visible window, and the publisher for a changed quantity-ahead.
 	std::function<int32_t(int32_t instrumentId, bool isBid, int32_t ticks)> ReadLevelQuantity;
 	std::function<bool(int32_t instrumentId, bool isBid, int32_t ticks)> IsPriceVisible;
 	std::function<void(uint64_t clientOrderId, int32_t quantityAhead)> OnQuantityAhead;
@@ -152,8 +141,7 @@ public:
 				continue;
 			}
 
-			// Step 2: Our own order's events are bookkeeping, not queue movement. Seeing our
-			// arrival (some environments only name us here) upgrades the slot to exact.
+			// Step 2: Our own order's events are bookkeeping, not queue movement; seeing our arrival upgrades the slot to exact.
 			if (orderId != 0 && orderId == order.ExchangeOrderID)
 			{
 				if (!order.Exact && priority != 0)
@@ -217,8 +205,7 @@ public:
 			order.Touched = false;
 			const int32_t level = ReadLevelQuantity(order.InstrumentId, order.IsBid != 0, order.Ticks);
 
-			// Step 1: Below the window and unseeded: the moment the level becomes visible, its
-			// total fixes the position exactly: ahead = total − ours − joined-behind.
+			// Step 1: Unseeded below the window: when the level becomes visible its total fixes the position — ahead = total − ours − joined-behind.
 			if (!order.Seeded)
 			{
 				if (level > 0 && IsPriceVisible(order.InstrumentId, order.IsBid != 0, order.Ticks))
@@ -229,8 +216,7 @@ public:
 			}
 			else if (!order.Exact)
 			{
-				// Step 2: Estimator: trades consume the front exactly; the remaining decrease is
-				// cancellation, taken from the front in proportion.
+				// Step 2: Estimator: trades consume the front exactly; the remaining decrease is cancellation, taken from the front in proportion.
 				int32_t decrease = order.LastLevelQuantity - level;
 				const int32_t traded = order.EventTraded < decrease ? order.EventTraded : decrease;
 				order.QueueAhead -= traded;
@@ -262,8 +248,7 @@ private:
 			++_activeCount;
 		}
 
-		// Step 2: Fresh state for this (possibly new) price, and the level total at send time —
-		// the anchor the reconcile builds on.
+		// Step 2: Fresh state for this price, plus the level total at send time — the anchor the reconcile builds on.
 		*order = OwnOrder{};
 		order->ClientOrderId = command.ClientOrderId;
 		order->SecurityID = command.SecurityID;
@@ -285,8 +270,7 @@ private:
 		order.ExchangeOrderID = command.ExchangeOrderID;
 		order.State = SlotState::Armed;
 
-		// Step 1: Find our own arrival in the log. Before it, every change moved the level we
-		// eventually joined behind; after it, only events ahead of our priority move us.
+		// Step 1: Find our own arrival in the log — before it, changes moved the level we joined behind; after it, only events ahead of our priority move us.
 		int32_t ourArrival = -1;
 		for (int32_t i = 0; i < order.LogCount; ++i)
 		{
@@ -319,8 +303,7 @@ private:
 		}
 		else
 		{
-			// Step 3: Estimator: no order detail named us. Inside the window, everything at the
-			// level less ourselves; below it, unknown until the level becomes visible.
+			// Step 3: Estimator: no order detail named us — inside the window, the level less ourselves; below it, unknown until it becomes visible.
 			++EstimatorSeeds;
 			if (order.LogOverflow) ++LogOverflows;
 			const int32_t level = ReadLevelQuantity(order.InstrumentId, order.IsBid != 0, order.Ticks);
@@ -374,8 +357,7 @@ private:
 		return nullptr;
 	}
 
-	// The signed change an order event applies to its level's total. An update's old size is
-	// not on the wire, so its delta is unknown — logged as zero and counted when it matters.
+	// The signed change an order event applies to its level's total; an update's old size is not on the wire, so its delta is zero.
 	static int32_t SignedDelta(int32_t quantity, OrderUpdateAction action)
 	{
 		switch (action)
@@ -396,8 +378,7 @@ private:
 		order.Log[order.LogCount++] = LogEntry{orderId, priority, quantityDelta, action};
 	}
 
-	// Keep the answer inside what the level itself allows: never negative, never more than
-	// everything at the level that is not us.
+	// Keep the answer inside what the level allows: never negative, never more than everything at the level that is not us.
 	static int32_t Clamp(int32_t queueAhead, int32_t levelQuantity)
 	{
 		if (queueAhead < 0)

@@ -1,20 +1,17 @@
 #pragma once
 
 // Turns iLink 3 messages into the exact bytes that go on the connection, and locates one
-// complete message inside a receive buffer. This is the boundary between our typed structs
-// and the raw stream.
+// complete message inside a receive buffer — the boundary between our typed structs and the
+// raw stream.
 //
-// Every message on the connection has the same shape, all little-endian:
+// Every message has the same little-endian shape:
 //   [framing header : 2-byte total length, 2-byte encoding marker 0xCAFE ]
 //   [message header : 2-byte block length, 2-byte template id, 2-byte schema id, version ]
 //   [fixed body     : the generated struct for that template; its size == the block length ]
 //   [trailing data  : repeating groups or variable-length fields, when a message has them ]
-// The framing header's total length counts the whole message including its own four bytes
-// (checked against CME's own worked example: 128 = 4 + 8 + 116).
-//
-// The two logon messages (Negotiate and Establish) end with a variable-length Credentials
-// field that CME does not use yet but requires to be present with length zero — two 0x00
-// bytes appended after the body.
+// The framing total length counts the whole message including its own four bytes. The two logon
+// messages (Negotiate and Establish) end with a variable-length Credentials field CME requires
+// present but empty — two 0x00 bytes appended after the body.
 
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"
@@ -34,8 +31,7 @@ namespace ILink3
 inline constexpr size_t FramingHeaderLength = sizeof(SimpleOpenFramingHeader);              // 4
 inline constexpr size_t MessagePrefixLength = FramingHeaderLength + sizeof(MessageHeader);  // 12
 
-// Write framing header + message header + body + a run of trailing zero bytes into `dst`.
-// Returns the total number of bytes written.
+// Write framing header + message header + body + trailing zero bytes into `dst`; returns bytes written.
 inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t blockLength, const void* body, size_t bodyLength, size_t trailingZeros)
 {
 	// Step 1: Work out the full size and make sure it fits in the caller's buffer.
@@ -43,8 +39,7 @@ inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t
 	if (dst.size() < total)
 		throw std::runtime_error("ILink3::FrameMessage: destination buffer too small");
 
-	// Step 2: Write the framing header — total length (including these four bytes) and the
-	// fixed encoding marker.
+	// Step 2: Write the framing header — total length (including these four bytes) and encoding marker.
 	SimpleOpenFramingHeader framing{};
 	framing.MessageLength = static_cast<uint16_t>(total);
 	framing.EncodingType = SbeEncodingType;   // 0xCAFE
@@ -68,15 +63,13 @@ inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t
 	return total;
 }
 
-// Make a session identifier: microseconds since 1970. CME asks that it strictly increase
-// through the week, and the current time naturally does.
+// A session identifier: microseconds since 1970, which strictly increases through the week as CME requires.
 inline uint64_t MakeUuid()
 {
 	return static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch) / 1000ULL;
 }
 
-// Current time in nanoseconds since 1970 for a message's request timestamp; CME rejects one
-// more than five seconds old.
+// Current time in nanoseconds since 1970 for a request timestamp; CME rejects one over five seconds old.
 inline uint64_t RequestTimestampNow()
 {
 	return static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
@@ -135,9 +128,7 @@ inline size_t EncodeEstablish(const ILink3Config& config, uint64_t uuid, uint64_
 	return FrameMessage(dst, Establish::TemplateId, Establish::BlockLength, &establish, sizeof(establish), sizeof(uint16_t));
 }
 
-// Write the client order id into a message's text ClOrdID field, on the stack — the id rides
-// to the exchange as decimal text, and formatting it here keeps every order builder allocation
-// free (a std::string would heap-allocate on the hot path).
+// Write the client order id into a message's text ClOrdID field on the stack — allocation-free decimal formatting on the hot path.
 inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId)
 {
 	char buffer[24];
@@ -146,9 +137,7 @@ inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId
 	clOrdId.Set(buffer);
 }
 
-// Set every shared optional order field to its "not present" sentinel — the block a new order
-// and a replace both need, so a zero mistaken for a real price or quantity can only ever go
-// wrong in one place. Both message types carry these ten fields with these types.
+// Set every shared optional order field to its "not present" sentinel in one place, so a zero mistaken for a real price or quantity can only go wrong here.
 template <typename Order> void SetUnusedOptionalFields(Order& order)
 {
 	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
@@ -167,10 +156,7 @@ template <typename Order> void SetUnusedOptionalFields(Order& order)
 	order.DiscretionPrice.Mantissa = PriceNull;
 }
 
-// Build a Limit-order NewOrderSingle. The optional fields it does not use are set to their
-// "not present" sentinels (a zero would be read as a real price or quantity — a classic source
-// of rejects). Price is in units of ten-to-the minus-nine. The gateway fills SeqNum and
-// SendingTimeEpoch when it sends, so they are left zero here.
+// Build a Limit NewOrderSingle; price is in units of ten-to-the-minus-nine, and the gateway fills SeqNum and SendingTimeEpoch on send.
 inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The order the strategy actually wants.
@@ -194,9 +180,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 	return order;
 }
 
-// Build an OrderCancelRequest to pull a working order. It references the order by the exchange's
-// own id (returned on the acceptance report), so it needs no party details of its own. The
-// gateway fills SeqNum and SendingTimeEpoch when it sends.
+// Build an OrderCancelRequest to pull a working order by the exchange's own id (so no party details); the gateway fills SeqNum and SendingTimeEpoch on send.
 inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	OrderCancelRequest cancel{};
@@ -213,9 +197,7 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 	return cancel;
 }
 
-// Build an OrderCancelReplaceRequest to move a working order to a new price and/or size. It
-// references the order by the exchange's own id, with every optional field set to its "not
-// present" value. The gateway fills SeqNum and SendingTimeEpoch when it sends.
+// Build an OrderCancelReplaceRequest to move a working order to a new price/size by the exchange's own id; the gateway fills SeqNum and SendingTimeEpoch on send.
 inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The new price and size, referencing the working order.
@@ -239,10 +221,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	return replace;
 }
 
-// Build a framed PartyDetailsDefinitionRequest(518): registers the trading parties (firm,
-// account, operator, and clearing firm on a give-up) under `partyDetailsListReqId`, which
-// every order then references. The caller supplies the sequence number and send time. Returns
-// bytes written.
+// Build a framed PartyDetailsDefinitionRequest(518): registers the trading parties under `partyDetailsListReqId`, which every order references; the caller supplies the sequence number and send time.
 inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& parties, uint64_t partyDetailsListReqId, uint32_t seqNo, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
 {
 	// Step 1: Fill the root block. Optional fields we are not using get their null values.
@@ -275,9 +254,7 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	std::memcpy(body, &root, sizeof(root));
 	size_t pos = PartyDetailsDefinitionRequest::BlockLength;
 
-	// Step 3: Gather the party entries that are set (skip any that are empty). Information
-	// required for market regulation compliance, in CME's documented role order: take-up firm
-	// and account (give-up only), then executing firm, operator, and customer account.
+	// Step 3: Gather the party entries that are set, in CME's documented role order.
 	PartyDetailsDefinitionRequest_NoPartyDetails entries[5]{};
 	uint8_t count = 0;
 	auto addParty = [&](const std::string& id, PartyDetailRole role)
@@ -302,9 +279,7 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	return FrameMessage(dst, PartyDetailsDefinitionRequest::TemplateId, PartyDetailsDefinitionRequest::BlockLength, body, pos, 0);
 }
 
-// Build a framed Sequence(506): the heartbeat that keeps the session alive, and the way we
-// tell CME our next outbound sequence number. Unlike the logon messages it is not signed and
-// has no trailing field. Returns bytes written.
+// Build a framed Sequence(506): the heartbeat that keeps the session alive and reports our next outbound sequence number; not signed, no trailing field.
 inline size_t EncodeSequence(uint64_t uuid, uint32_t nextSeqNo, std::span<uint8_t> dst)
 {
 	// Step 1: Fill the small body.
@@ -318,10 +293,7 @@ inline size_t EncodeSequence(uint64_t uuid, uint32_t nextSeqNo, std::span<uint8_
 	return FrameMessage(dst, Sequence::TemplateId, Sequence::BlockLength, &sequence, sizeof(sequence), 0);
 }
 
-// Build a framed RetransmitRequest(508): ask CME to resend `count` of its business messages
-// starting at `fromSeqNo` — the recovery step after a reconnect shows we missed some. Both
-// session id fields carry the same id (recovery within the current session). Like Sequence
-// it is not signed and has no trailing field. Returns bytes written.
+// Build a framed RetransmitRequest(508): ask CME to resend `count` business messages from `fromSeqNo` to recover after a reconnect (both session ids are the current one); not signed, no trailing field.
 inline size_t EncodeRetransmitRequest(uint64_t uuid, uint32_t fromSeqNo, uint16_t count, std::span<uint8_t> dst)
 {
 	// Step 1: Fill the small body.
@@ -336,8 +308,7 @@ inline size_t EncodeRetransmitRequest(uint64_t uuid, uint32_t fromSeqNo, uint16_
 	return FrameMessage(dst, RetransmitRequest::TemplateId, RetransmitRequest::BlockLength, &request, sizeof(request), 0);
 }
 
-// A pointer to one complete message that has been located inside a receive buffer. It does
-// not own the bytes — it just marks where the message is and how to read it.
+// A non-owning pointer to one complete message located inside a receive buffer — where it is and how to read it.
 struct FramedMessage
 {
 	uint16_t TemplateId = 0;
@@ -345,16 +316,14 @@ struct FramedMessage
 	const uint8_t* Body = nullptr;   // first byte of the message body (past both headers)
 	size_t TotalLength = 0;          // whole message size, so the caller can advance past it
 
-	// Reinterpret the body as a given generated struct. The caller must have checked the
-	// template id first, so it is casting to the right type.
+	// Reinterpret the body as a generated struct; the caller must have checked the template id first.
 	template <typename T> const T* As() const
 	{
 		return reinterpret_cast<const T*>(Body);
 	}
 };
 
-// Try to locate one whole message at the front of `buf`. Returns false, leaving `out`
-// untouched, when the buffer does not yet hold a complete message (read more, then retry).
+// Locate one whole message at the front of `buf`; false (out untouched) when no complete message is buffered yet.
 inline bool TryFrame(std::span<const uint8_t> buf, FramedMessage& out)
 {
 	// Step 1: Need at least both headers before anything can be read.

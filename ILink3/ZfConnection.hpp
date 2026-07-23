@@ -4,16 +4,10 @@
 // Solarflare port — the production transport for the tail-latency target. It presents the
 // exact surface of TcpConnection, so the gateway template stamps out either one unchanged.
 //
-// One connection owns one TCPDirect stack, and the single thread that owns the gateway
-// drives everything — TCPDirect stacks are single-threaded by design, which is the same
-// one-thread-owns-the-session rule the server already follows. Sends take the adapter's
-// cut-through path when available; receives copy into the caller's buffer (zero-copy and
-// hardware receive timestamps are a later refinement on this same surface).
-//
-// The Solarflare interface is named by the standard ZF_ATTR environment variable (for
-// example ZF_ATTR="interface=p513p1"), set by whatever launches the process, so this class
-// needs no configuration of its own. The stack survives reconnects: only the connection
-// itself is torn down and remade.
+// One connection owns one TCPDirect stack, driven entirely by the single thread that owns the
+// gateway (TCPDirect stacks are single-threaded by design). The Solarflare interface is named
+// by the ZF_ATTR environment variable (for example ZF_ATTR="interface=p513p1"), so this class
+// needs no configuration of its own; the stack survives reconnects, only the connection is remade.
 
 #include <zf/zf.h>
 
@@ -59,8 +53,7 @@ public:
 	// True while a connection is open.
 	bool IsOpen() const { return _zocket != nullptr; }
 
-	// Open a connection to the numeric address and port; throws on any failure. The
-	// handshake is driven by hand and bounded by connectTimeoutMs.
+	// Open a connection to the numeric address and port; throws on any failure. The handshake is driven by hand, bounded by connectTimeoutMs.
 	void Connect(const std::string& ip, uint16_t port, int recvTimeoutSeconds = 10, int connectTimeoutMs = 2000)
 	{
 		// Step 1: Drop any connection already held; the stack beneath it is kept.
@@ -75,8 +68,7 @@ public:
 		if (::inet_pton(AF_INET, ip.c_str(), &address.sin_addr) != 1)
 			throw std::runtime_error("ZfConnection: bad address " + ip);
 
-		// Step 3: Start the handshake. The connect call resolves the route and returns
-		// without waiting; the handle becomes the connection object on success.
+		// Step 3: Start the handshake — connect resolves the route and returns without waiting; the handle becomes the connection on success.
 		zft_handle* handle = nullptr;
 		int rc = zft_alloc(_stack, _attributes, &handle);
 		if (rc != 0)
@@ -110,8 +102,7 @@ public:
 	// Change the receive time limit on the open connection.
 	void SetReceiveTimeout(int milliseconds) { _recvTimeoutMs = milliseconds; }
 
-	// Send the whole buffer; throws on error. A full send queue is drained by servicing the
-	// stack and retrying — the bytes are accepted or the connection is declared dead.
+	// Send the whole buffer; throws on error. A full send queue is drained by servicing the stack and retrying until the bytes are accepted.
 	void SendAll(std::span<const uint8_t> data)
 	{
 		// Step 1: Keep sending until nothing is left.
@@ -137,9 +128,7 @@ public:
 		}
 	}
 
-	// Read once. Returns the byte count, 0 if the peer closed, or -1 if nothing arrived
-	// within the receive time limit; throws on a real error. The wait is a spin driving the
-	// stack — this thread owns the stack, so nobody else can.
+	// Read once: byte count, 0 if the peer closed, or -1 on a receive timeout; throws on a real error. The wait spins driving the stack, which only this thread owns.
 	ssize_t Recv(std::span<uint8_t> buffer)
 	{
 		if (_zocket == nullptr)
@@ -174,9 +163,7 @@ public:
 	}
 
 private:
-	// Initialize the library and allocate this connection's stack, first time through. The
-	// stack allocation is the step that needs the Solarflare port (from ZF_ATTR) and the
-	// activated license, so its failure message points there.
+	// Initialize the library and allocate this connection's stack, first time through; stack allocation is what needs the Solarflare port (from ZF_ATTR) and an active license, so its failure message names them.
 	void EnsureStack()
 	{
 		if (_stack != nullptr)

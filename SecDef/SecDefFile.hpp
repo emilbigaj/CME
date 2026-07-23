@@ -1,21 +1,16 @@
 #pragma once
 
-// Loads the CME security-definition ("secdef") flat file and turns each tradeable instrument
-// into the HFT library's own instrument header, ready to be committed to the trading server's
-// catalog. We keep only the two kinds the strategy trades: outright futures and the simple
-// one-to-one calendar spreads built from two of them. Options and the more exotic multi-leg
-// strategies are skipped.
+// Loads the CME security-definition ("secdef") flat file and turns each tradeable instrument into
+// the HFT library's own instrument header, ready to commit to the trading server's catalog. We keep
+// only the two kinds the strategy trades: outright futures and the one-to-one calendar spreads built
+// from two of them; options and exotic multi-leg strategies are skipped.
 //
-// The file is a line per instrument, each line a list of FIX tag=value fields separated by the
-// start-of-heading byte (0x01). We read it once at start-up (a cold path), so clarity beats
-// speed here. Futures are built as we read them; a spread is resolved afterwards by looking up
-// its two legs among the futures we already parsed, so the spread header can carry each leg's
-// expiry.
-//
-// The HFT header does not carry the exchange's own ids, so each loaded record keeps the three
-// CME-specific values the order and market-data paths need: the SecurityID that names the
-// instrument on the wire, the MarketSegmentID that says which order gateway to route to, and
-// the market-data Channel it publishes on.
+// Each line is a list of tag=value fields split on the start-of-heading byte (0x01), read once at
+// start-up (a cold path), so clarity beats speed. Futures are built as read; a spread is resolved
+// afterwards from its two already-parsed leg futures, so its header can carry each leg's expiry. The
+// HFT header carries no exchange ids, so each record keeps the three CME values the order and
+// market-data paths need: the SecurityID (names it on the wire), MarketSegmentID (which order
+// gateway), and Channel (which market-data feed).
 
 #include "Instrument.hpp"   // Data::InstrumentHeader128 / FutureHeader / SpreadHeader / ExpiryType
 #include "String.hpp"       // Tools::String8
@@ -34,10 +29,9 @@
 namespace SecDef
 {
 
-// One instrument from the file: the HFT header the server will commit, plus the exchange ids
-// that the header itself does not carry (routing and market-data identity). For a spread the
-// two leg SecurityIDs are kept as well, so its legs can be resolved to allocated instruments
-// later.
+// One instrument from the file: the HFT header the server will commit, plus the exchange ids the
+// header itself does not carry (routing and market-data identity); a spread also keeps its two leg
+// SecurityIDs so the legs can be resolved to allocated instruments later.
 struct Loaded
 {
 	Data::InstrumentHeader128 Header;   // the Future or Spread variant, ready for the catalog
@@ -47,15 +41,12 @@ struct Loaded
 	int32_t LongLegSecurityID = 0;      // spread only: the buy leg's SecurityID
 	int32_t ShortLegSecurityID = 0;     // spread only: the sell leg's SecurityID
 
-	// Today's price band (conventional prices). An order outside [Low, High] is rejected; the
-	// reference is the prior settlement, a rough anchor for where the market is.
+	// Today's price band (conventional prices); an order outside [Low, High] is rejected, the reference the prior settlement.
 	double LowLimitPrice = 0.0;         // tag 1148 — lowest valid order price today
 	double HighLimitPrice = 0.0;        // tag 1149 — highest valid order price today
 	double ReferencePrice = 0.0;        // tag 1150 — prior settlement price
 
-	// The order wire carries the exchange (Globex) price, not the conventional one:
-	// conventionalPrice = GlobexPrice x DisplayFactor. Divide a conventional price by this to get
-	// the Globex price the order must send (a whole number of raw ticks).
+	// tag 9787: conventional price = Globex wire price x this; divide a conventional price by it to get the Globex price an order sends.
 	double DisplayFactor = 1.0;         // tag 9787
 };
 
@@ -78,8 +69,7 @@ public:
 
 		SecDefFile file;
 
-		// Step 2: First pass — build every future immediately, and set the spread lines aside
-		// (a spread needs its legs' expiries, which come from the futures).
+		// Step 2: First pass — build every future now; set spread lines aside (they need their legs' expiries).
 		std::vector<Loaded> pendingSpreads;
 		std::string line;
 		while (std::getline(stream, line))
@@ -150,8 +140,7 @@ private:
 		std::vector<ParsedLeg> Legs;
 	};
 
-	// Parse one line into its fields; return nothing for the kinds we do not trade (options and
-	// non-calendar strategies).
+	// Parse one line into its fields; nothing for the kinds we do not trade (options, non-calendar strategies).
 	static std::optional<Parsed> ParseLine(const std::string& line)
 	{
 		// Step 1: Walk the tag=value fields, splitting on the start-of-heading byte.
@@ -179,7 +168,7 @@ private:
 
 		// Step 2: Keep only futures and one-to-one calendar spreads.
 		if (securityType != "FUT")
-			return std::nullopt;   // options (OOF) and the like
+			return std::nullopt;   // options and the like
 		if (p.Legs.empty())
 		{
 			p.Kind = InstrumentKind::Future;
@@ -201,7 +190,7 @@ private:
 		return p;
 	}
 
-	// Copy one field into the parse state, keyed by its FIX tag.
+	// Copy one field into the parse state, keyed by its tag.
 	static void ApplyField(Parsed& p, int32_t tag, std::string_view value, std::string& securityType, std::string& subType, std::string& maturity, int32_t& currentEventType)
 	{
 		switch (tag)
@@ -250,8 +239,7 @@ private:
 		header.Root = Tools::String8(p.Root);
 		header.InstrumentHeaderId = -1;         // assigned when committed to the server catalog
 		header.InstrumentId = -1;               // assigned when a client allocates it
-		// The conventional (display) tick is the raw increment scaled by the display factor:
-		// e.g. E-mini S&P 500 is 25 raw x 0.01 = 0.25 index points.
+		// Conventional (display) tick = raw increment x display factor (E-mini S&P 500: 25 x 0.01 = 0.25 index points).
 		const double tickSize = p.MinPriceIncrement * p.DisplayFactor;
 		header.TickSize = tickSize;
 		header.InverseTickSize = tickSize > 0.0 ? 1.0 / tickSize : 0.0;
@@ -284,8 +272,7 @@ private:
 		return loaded;
 	}
 
-	// Build the parts of a spread header we know from its own line; its legs' expiries are filled
-	// in later once the legs are resolved.
+	// Build the parts of a spread header known from its own line; its legs' expiries are filled in later.
 	static Loaded BuildSpreadShell(const Parsed& p)
 	{
 		Loaded loaded;
@@ -316,8 +303,7 @@ private:
 			_bySymbol.emplace(symbol, securityId);
 	}
 
-	// Fill a spread's leg expiries from the already-loaded leg futures, then add it. Spreads whose
-	// legs are not both present as futures are dropped.
+	// Fill a spread's leg expiries from the already-loaded leg futures, then add it; dropped if either leg is missing.
 	void ResolveAndAddSpread(Loaded& spread)
 	{
 		const Loaded* longLeg = FindBySecurityId(spread.LongLegSecurityID);
@@ -349,8 +335,7 @@ private:
 		return value;
 	}
 
-	// Turn a CME event timestamp ("YYYYMMDDHHMMSS...") into a Timestamp; only the parts present
-	// are used.
+	// Turn a CME event timestamp ("YYYYMMDDHHMMSS...") into a Timestamp; only the parts present are used.
 	static Tools::Timestamp ParseEventTime(std::string_view s)
 	{
 		if (s.size() < 8)

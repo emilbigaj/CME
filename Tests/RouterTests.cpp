@@ -56,12 +56,8 @@ int main(int argc, char** argv)
 		ILink3::MarketSegmentGateway gateway(config, marketSegmentId, &logger);
 
 		// Step 3: Build the router for this instrument and print whatever it publishes.
-		// Capacity covers the full global-index space the packed id can carry (the test id below
-		// is a timestamp, so its index bits are arbitrary).
 		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location);
-		// Stand in for the server's shared order state: capture what the router publishes and
-		// hand it back, so the router can read the order's existence and exchange id (there is
-		// no real server behind this standalone test).
+		// Stand in for the server's shared order state: capture what the router publishes and hand it back, so it can read the order's existence and exchange id.
 		bool isResting = false;
 		Execution::OrderState lastState{};
 		router.ReadOrderState = [&](uint64_t clientOrderId)
@@ -98,8 +94,7 @@ int main(int argc, char** argv)
 		Execution::OrderTarget target{};
 		target.OrderTargetAction = Execution::OrderTargetAction::Create;
 		target.OrderTargetStatus = Execution::OrderStateStatus::Active;
-		// A unique id per run (the exchange rejects a duplicate ClOrdID within a session/day).
-		// The instrument id (0, matching the router) and the other ids are packed inside.
+		// A unique id per run (the exchange rejects a duplicate client order id within a session or day).
 		Execution::OrderId clientOrderId{};
 		clientOrderId.Generation(static_cast<uint32_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch));
 		clientOrderId.InstrumentId(0);
@@ -110,8 +105,7 @@ int main(int argc, char** argv)
 		std::cout << "Routing create: buy 1 @ ticks " << ticks << " (" << ticks * tickSize << ")\n";
 		router.OnOrderTarget(target);
 
-		// Step 7: Walk the full lifecycle as the states come back: once resting, replace it one
-		// tick higher; once the replace confirms, cancel it and watch it go done.
+		// Step 7: Walk the lifecycle as states come back: replace one tick higher once resting, then cancel once the replace confirms.
 		bool replaceSent = false, cancelSent = false;
 		const int64_t start = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 		while (gateway.State() == ILink3::SessionState::Established)

@@ -1,21 +1,14 @@
 #pragma once
 
-// Records every message we send to and receive from CME, without slowing the trading path.
+// Records every message we send to and receive from CME, without slowing the trading path. The
+// session thread copies the raw bytes and a timestamp into a lock-free queue and moves on (tens of
+// nanoseconds, no formatting, no file access); a background thread pinned to non-trading cores
+// drains the queue, decodes each message into text, and appends it to a daily file.
 //
-// The trick is to split the work across two threads. The session thread — the one that owns
-// the connection — does the bare minimum: it copies the raw message bytes and a timestamp
-// into a lock-free queue and moves on (tens of nanoseconds, no formatting, no file access).
-// A separate background thread, pinned to non-trading cores, drains that queue whenever it
-// has spare time, decodes each message into readable text, and appends it to a daily file.
-//
-// There is one queue per connection, and both directions (send and receive) share it with a
-// one-byte flag, so the file reads in true processing order: a message we sent, then the
-// reply, exactly as they happened. If the background thread ever falls behind and the queue
-// fills, the session thread drops the log entry and counts it, rather than ever waiting — a
-// missing log line is harmless; a stalled order is not.
-//
-// One background thread drains all connections' queues in turn. Files live at
-//   /mnt/S/CME/<Environment>/Logs/MSGW_<id>/<date>.log
+// One queue per connection carries both directions with a one-byte flag, so the file reads in true
+// processing order. A full queue drops the entry and counts it rather than ever waiting — a missing
+// log line is harmless, a stalled order is not. One background thread drains all connections in turn.
+// Files live at /mnt/S/CME/<Environment>/Logs/MSGW_<id>/<date>.log
 
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"        // ToObjectType, ToJsonLine
@@ -47,16 +40,14 @@ enum class Direction : uint8_t
 	Send = 0, Recv = 1,
 };
 
-// The logger for one connection. The session thread calls Log() (the fast side); the drain
-// thread calls Drain() (the slow side). A single lock-free queue carries entries from one to
-// the other, so the two never block each other. Not copyable or movable — it holds a queue
-// with atomics and is referred to by pointer.
+// The logger for one connection. The session thread calls Log() (fast side), the drain thread
+// calls Drain() (slow side); a single lock-free queue carries entries between them so neither ever
+// blocks the other. Not copyable or movable — referred to by pointer.
 class CmeLogger
 {
-	// One entry in the queue: two timestamps and a direction flag, followed by the raw message
-	// bytes. The queue itself records each entry's length, so the message size is implicit.
+	// One entry: two timestamps and a direction flag, then the raw message bytes (length implicit).
 	static constexpr size_t TimestampBytes = sizeof(int64_t);
-	static constexpr size_t EntryPrefixBytes = TimestampBytes + TimestampBytes + 1;   // software, nic, direction
+	static constexpr size_t EntryPrefixBytes = TimestampBytes + TimestampBytes + 1;   // software timestamp, hardware timestamp, direction
 
 	Tools::ByteQueue _queue;
 	std::filesystem::path _directory;
@@ -84,8 +75,7 @@ public:
 	int32_t MarketSegmentId() const { return _marketSegmentId; }
 	uint64_t DroppedCount() const { return _droppedCount.load(std::memory_order_relaxed); }
 
-	// Fast side (session thread): record one raw framed message. Never blocks — if the queue
-	// is full the entry is dropped and counted.
+	// Fast side (session thread): record one raw framed message; never blocks — a full queue drops and counts it.
 	void Log(Direction direction, int64_t softwareTimestamp, int64_t nicTimestamp, std::span<const uint8_t> frame)
 	{
 		// Step 1: Reserve room for the fixed prefix plus the message bytes.
@@ -107,8 +97,7 @@ public:
 		_queue.Commit();
 	}
 
-	// Slow side (drain thread): write out every queued entry. Returns true if it wrote any,
-	// so the manager knows this pass was not idle.
+	// Slow side (drain thread): write out every queued entry; returns true if it wrote any (pass not idle).
 	bool Drain()
 	{
 		// Step 1: Pull and write entries until the queue is empty.
@@ -128,7 +117,7 @@ public:
 	}
 
 private:
-	// Decode one queued entry and append it as a JSON line to the right daily file.
+	// Decode one queued entry and append it as one line to the right daily file.
 	void WriteEntry(std::span<const uint8_t> entry)
 	{
 		// Step 1: Read back the prefix (two timestamps, direction) and locate the frame.
@@ -158,14 +147,13 @@ private:
 		}
 		else
 		{
-			line += "null";   // no hardware timestamp yet (kernel-socket bring-up phase)
+			line += "null";   // no hardware timestamp yet
 		}
 
-		// Step 4: Splice the decoded message fields in beside the metadata (or, if the message
-		// cannot be rendered as text, its raw bytes as hex).
+		// Step 4: Splice the decoded fields beside the metadata, or the raw bytes as hex if it will not render.
 		AppendMessage(line, frame);
 
-		// Step 5: One JSON object per line.
+		// Step 5: One object per line.
 		line += '}';
 		_stream << line << '\n';
 	}
@@ -179,8 +167,7 @@ private:
 		return ToObjectType(framed.TemplateId);
 	}
 
-	// Append the message body to `line`: its fields inline when they render as text, otherwise
-	// a hex dump under a "raw" key. Either way `line` is left without its closing brace.
+	// Append the message body to `line`: fields inline if they render as text, else a hex "raw" dump; leaves `line` unclosed.
 	static void AppendMessage(std::string& line, std::span<const uint8_t> frame)
 	{
 		// Step 1: Find the message body inside the frame.
@@ -203,10 +190,7 @@ private:
 			return;
 		}
 
-		// Step 3: A message carrying binary data (a logon signature) serializes with raw
-		// control bytes, which are not valid inside text. If any slipped in, log the raw bytes
-		// as hex instead so every line stays valid. (Properly escaped characters read as two
-		// printable characters like backslash-n, so this only catches genuine binary.)
+		// Step 3: A logon signature's binary control bytes are invalid in text; if any slipped in, dump raw hex instead.
 		for (char c : body)
 		{
 			if (static_cast<unsigned char>(c) < 0x20)
@@ -251,9 +235,8 @@ private:
 	}
 };
 
-// Owns every connection's logger and the single background thread that drains them all. Create
-// the loggers up front, then Start(); each session thread logs into its own logger, and this
-// one thread writes them all out in the background.
+// Owns every connection's logger and the single background thread that drains them all. Create the
+// loggers up front, then Start(); each session thread logs into its own logger, one thread writes them all out.
 class CmeLoggerManager
 {
 	std::unordered_map<std::string, std::unique_ptr<CmeLogger>> _loggers;   // keyed by directory
@@ -272,9 +255,7 @@ public:
 	CmeLoggerManager(const CmeLoggerManager&) = delete;
 	CmeLoggerManager& operator=(const CmeLoggerManager&) = delete;
 
-	// Standard log directory for one connection: <root>/CME/<Environment>/Logs/MSGW_<id>.
-	// The environment name comes from the enum itself (via magic_enum, the same mechanism glaze
-	// uses), so it always matches the enum with no separate table to keep in sync.
+	// Standard log directory for one connection; the environment name comes from the enum via magic_enum, so no table to keep in sync.
 	static std::filesystem::path LogDirectory(const std::filesystem::path& root, ILink3::Environment environment, int32_t marketSegmentId)
 	{
 		return root / "CME"
@@ -282,9 +263,7 @@ public:
 			/ "Logs" / ("MSGW_" + std::to_string(marketSegmentId));
 	}
 
-	// Create and register a logger for one connection, keyed by its directory, and return a
-	// reference the session uses. Throws if a logger for that directory already exists — two
-	// loggers writing the same file would interleave each other's lines.
+	// Create and register a logger for one connection, keyed by directory; throws on a duplicate, since two loggers would interleave the same file.
 	CmeLogger& NewLogger(const std::filesystem::path& directory, int32_t marketSegmentId)
 	{
 		std::lock_guard<std::mutex> lock(_loggersLock);

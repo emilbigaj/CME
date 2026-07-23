@@ -1,14 +1,14 @@
 #pragma once
 
 // Persistent session identity for one gateway connection: the week's session id and both
-// sequence counters, memory-mapped from a small file so the hot-path updates are plain
-// stores into a shared page — no system call, and the values survive a process restart.
-// CME expects one session id per trading week, reused across reconnects so the sequenced
-// streams continue and missed messages can be recovered; a fresh id belongs only at the
-// weekly reset or when this state is lost. The trading week starts Sunday 16:00 Chicago
-// time. After a whole-machine crash the mapped page may be stale on disk; the gateway's
-// write ordering keeps stored counters running ahead of the wire, never behind, so the
-// worst outcome is a benign sequence gap.
+// sequence counters, memory-mapped from a small file so hot-path updates are plain stores
+// into a shared page — no system call, and the values survive a process restart.
+//
+// CME reuses one session id per trading week (starting Sunday 16:00 Chicago) across reconnects
+// so the sequenced streams continue and missed messages recover; a fresh id belongs only at the
+// weekly reset or when this state is lost. After a whole-machine crash the mapped page may be
+// stale on disk, but the gateway keeps stored counters ahead of the wire, so the worst outcome
+// is a benign sequence gap.
 //
 // File: <root>/CME/<Environment>/Session/MSGW_<id>.state
 
@@ -24,7 +24,7 @@
 #include <stdexcept>
 #include <string>
 
-#include <magic_enum.hpp>   // enum -> name for the environment (same source glaze uses)
+#include <magic_enum.hpp>   // enum -> name for the environment
 
 namespace ILink3
 {
@@ -114,8 +114,7 @@ public:
 		const std::chrono::time_zone* chicago = std::chrono::locate_zone("America/Chicago");
 		const auto localNow = chicago->to_local(std::chrono::system_clock::now());
 
-		// Step 2: Walk back to this week's Sunday 16:00; earlier in the day (or week) than
-		// that means the week began the Sunday before.
+		// Step 2: Walk back to this week's Sunday 16:00; earlier than that means the Sunday before.
 		const auto today = std::chrono::floor<std::chrono::days>(localNow);
 		const std::chrono::weekday weekday{today};
 		auto weekStart = today - std::chrono::days{weekday.c_encoding()} + std::chrono::hours{16};

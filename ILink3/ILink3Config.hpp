@@ -5,11 +5,9 @@
 // connect to. It is loaded once at start-up from a settings file and never touched on the
 // fast path.
 //
-// Field names deliberately match the words on CME's credential sheet exactly, so the
-// settings file, this struct, and CME's paperwork all read the same. There is one settings
-// file per environment, at Config/<Environment>/ILink3.json. Load() reads and checks a file;
-// Save() writes it back in full (secret included, so those files stay out of version
-// control); ToString() is the log-safe view, with the secret masked.
+// Field names deliberately match CME's credential sheet exactly. One settings file per environment,
+// at Config/<Environment>/ILink3.json: Load() reads and checks it; Save() writes it back in full
+// (secret included, so those files stay out of version control); ToString() is the log-safe, masked view.
 
 #include "Json.hpp"      // Tools::Json (reads/writes these structs as text)
 #include "String.hpp"    // Tools::StringN (fixed-width text fields)
@@ -31,9 +29,8 @@ enum class Environment : uint8_t
 	Cert = 0, NewRelease = 1, Production = 2,
 };
 
-// Holds the account secret. The trick here: it reads and writes to a settings file at full
-// fidelity (so the real key survives a load/save round trip), but the owning config masks it
-// in ToString(), so a stray log line can never leak the key.
+// Holds the account secret: read and written at full fidelity (the key survives a load/save
+// round trip), but masked by the owning config's ToString() so a stray log line never leaks it.
 struct Secret
 {
 	std::string Value;
@@ -71,9 +68,8 @@ struct Secret
 	};
 };
 
-// One market-segment gateway from the credential sheet: an identifier, a human description,
-// and the two addresses (a primary and a backup) that serve that group of products. In the
-// direct-connection model each connection talks to exactly one of these.
+// One market-segment gateway from the credential sheet: an id, a description, and the primary
+// and backup addresses serving that group of products; each connection talks to exactly one.
 struct MarketSegment
 {
 	int32_t MarketSegmentID = 0;
@@ -124,11 +120,8 @@ struct TradingSystemConfig
 	};
 };
 
-// Who is trading and how the trade clears. These are registered once per session (via a
-// PartyDetailsDefinitionRequest) and then referenced by every order, so they are not sent on
-// each order. The names are the firm's own from its CME registration. TakeUpFirm is the
-// clearing firm when it differs from the executing firm (a give-up); leave it empty for
-// self-clearing. Operator is also stamped on each order as the sender id.
+// Who is trading and how the trade clears: registered once per session (a PartyDetailsDefinitionRequest)
+// and referenced by every order, not sent on each. Names are the firm's own from its CME registration.
 struct PartyDetailsConfig
 {
 	std::string Operator;          // party role Operator, and each order's SenderID
@@ -139,10 +132,8 @@ struct PartyDetailsConfig
 	std::string Location;          // each order's Location field (sender's desk / geography)
 	uint64_t SelfMatchPreventionID = 0;
 
-	// Compliance codes (raw values so the config sets them without needing the enum names).
-	// Defaults match the firm's registered CME settings; every one is a required field on the
-	// registration, so none may be left absent.
-	uint8_t CustOrderCapacity = 2;             // CTI code: 1 member-own, 2 firm-prop, 3 member-other, 4 all-other
+	// Compliance codes as raw values (no enum names needed); every one is a required registration field.
+	uint8_t CustOrderCapacity = 2;             // 1 member-own, 2 firm-prop, 3 member-other, 4 all-other
 	uint8_t ClearingAccountType = 0;           // 0 customer, 1 firm
 	char SelfMatchPreventionInstruction = 'O'; // O cancel-oldest, N cancel-newest
 	uint8_t AvgPxIndicator = 0;                // 0 no average pricing, 1 avg-price group, 3 notional avg-price group
@@ -193,10 +184,8 @@ struct ILink3Config
 	TradingSystemConfig TradingSystem;
 	uint16_t KeepAliveIntervalMs = 30000;   // CME allows 5000..60000
 
-	// The Order Entry Service Gateway's market segment (12 on every CME environment): the
-	// dedicated segment where party details are registered once, for every order to reference.
-	// It must also appear in MarketSegments to be addressable. 0 = do not register; every
-	// order-management message then carries its own on-demand party definition.
+	// The Order Entry Service Gateway's market segment (12 on every CME environment) where party
+	// details are registered once for every order to reference; must appear in MarketSegments. 0 = do not register.
 	int32_t ServiceGatewayMarketSegmentID = 0;
 
 	// ---- who is trading (registered once per session, referenced by every order) ----

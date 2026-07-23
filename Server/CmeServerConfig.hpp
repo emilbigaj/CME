@@ -27,12 +27,9 @@ struct CmeServerConfig
 	std::string MarketDataInterfaceIp;    // the interface the A feeds are joined on
 	// The interface for the redundant B feeds (their own network path); empty = A only.
 	std::string MarketDataInterfaceIpB;
-	// Which order-entry transport to stamp the server out on: "Kernel" (ordinary sockets;
-	// bring-up, certification) or "TcpDirect" (kernel bypass on a Solarflare port, named by
-	// the ZF_ATTR environment variable; production).
+	// Order-entry transport: "Kernel" (ordinary sockets, for bring-up and certification) or "TcpDirect" (Solarflare kernel bypass, for production).
 	std::string Transport = "Kernel";
-	// Which market-data receive path: "Kernel" (ordinary multicast sockets) or "EfVi"
-	// (kernel bypass on the Solarflare ports; production).
+	// Market-data receive path: "Kernel" (ordinary multicast sockets) or "EfVi" (Solarflare kernel bypass, for production).
 	std::string MarketDataTransport = "Kernel";
 	bool StubLoggingServer = false;       // testing only: accept our own logging connections
 
