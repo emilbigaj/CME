@@ -199,8 +199,8 @@ public:
 		const bool isManual = !target.OrderHeader.OrderId.IsAlgoOrder();
 		const uint64_t requestId = _gateway->NextOrderRequestId();
 		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
-		if (!isCancel && OnOrderSent)
-			OnOrderSent(clientOrderId, target.OrderProfile.Ticks, static_cast<int32_t>(quantity), side == SideReq::Buy);
+		if (!isCancel)
+			QueueSent(clientOrderId, target.OrderProfile);
 
 		// Step 3: Build and send this action's wire message. Each builder stamps the client
 		// order id into the message's ClOrdID itself, on the stack.
@@ -227,21 +227,34 @@ public:
 		}
 	}
 
+	// Decode this message as its concrete report type (chosen by the template id) and hand it to
+	// `visit`; false if it is not an execution report. This is the one place the wire's runtime
+	// type becomes a compile-time type — every typed handler funnels through here rather than
+	// repeating the switch. `visit` is a template parameter, so it inlines flat into the switch:
+	// the same code the hand-written switches produced, no indirect call and no copy of the report.
+	template <typename Visitor>
+	static bool VisitReport(const FramedMessage& message, Visitor&& visit)
+	{
+		switch (message.TemplateId)
+		{
+			case ExecutionReportNew::TemplateId:           visit(*message.As<ExecutionReportNew>()); return true;
+			case ExecutionReportModify::TemplateId:        visit(*message.As<ExecutionReportModify>()); return true;
+			case ExecutionReportCancel::TemplateId:        visit(*message.As<ExecutionReportCancel>()); return true;
+			case ExecutionReportTradeOutright::TemplateId: visit(*message.As<ExecutionReportTradeOutright>()); return true;
+			case ExecutionReportReject::TemplateId:        visit(*message.As<ExecutionReportReject>()); return true;
+			case OrderCancelReject::TemplateId:            visit(*message.As<OrderCancelReject>()); return true;
+			case OrderCancelReplaceReject::TemplateId:     visit(*message.As<OrderCancelReplaceReject>()); return true;
+			default: return false;
+		}
+	}
+
 	// Pull the client order id out of any execution report, so the owner can route the message
 	// to the right instrument's router (the instrument id is packed inside the client order id).
 	static bool TryGetClientOrderId(const FramedMessage& message, uint64_t& clientOrderId)
 	{
-		switch (message.TemplateId)
-		{
-			case ExecutionReportNew::TemplateId:           return TryParseClientOrderId(message.As<ExecutionReportNew>()->ClOrdID, clientOrderId);
-			case ExecutionReportModify::TemplateId:        return TryParseClientOrderId(message.As<ExecutionReportModify>()->ClOrdID, clientOrderId);
-			case ExecutionReportCancel::TemplateId:        return TryParseClientOrderId(message.As<ExecutionReportCancel>()->ClOrdID, clientOrderId);
-			case ExecutionReportTradeOutright::TemplateId: return TryParseClientOrderId(message.As<ExecutionReportTradeOutright>()->ClOrdID, clientOrderId);
-			case ExecutionReportReject::TemplateId:        return TryParseClientOrderId(message.As<ExecutionReportReject>()->ClOrdID, clientOrderId);
-			case OrderCancelReject::TemplateId:            return TryParseClientOrderId(message.As<OrderCancelReject>()->ClOrdID, clientOrderId);
-			case OrderCancelReplaceReject::TemplateId:     return TryParseClientOrderId(message.As<OrderCancelReplaceReject>()->ClOrdID, clientOrderId);
-			default: return false;
-		}
+		bool parsed = false;
+		VisitReport(message, [&](const auto& report) { parsed = TryParseClientOrderId(report.ClOrdID, clientOrderId); });
+		return parsed;
 	}
 
 	// Reconcile one execution report and publish the resulting server event: a state change
@@ -249,17 +262,14 @@ public:
 	// mirrors back the target refused.
 	void OnExecutionReport(const FramedMessage& message)
 	{
-		switch (message.TemplateId)
+		VisitReport(message, [this](const auto& report)
 		{
-			case ExecutionReportNew::TemplateId:           OnOrderChanged(*message.As<ExecutionReportNew>()); break;
-			case ExecutionReportModify::TemplateId:        OnOrderChanged(*message.As<ExecutionReportModify>()); break;
-			case ExecutionReportCancel::TemplateId:        OnOrderChanged(*message.As<ExecutionReportCancel>()); break;
-			case ExecutionReportTradeOutright::TemplateId: OnOrderChanged(*message.As<ExecutionReportTradeOutright>()); break;
-			case ExecutionReportReject::TemplateId:        OnOrderChanged(*message.As<ExecutionReportReject>()); break;
-			case OrderCancelReject::TemplateId:            OnOrderReject(*message.As<OrderCancelReject>()); break;
-			case OrderCancelReplaceReject::TemplateId:     OnOrderReject(*message.As<OrderCancelReplaceReject>()); break;
-			default: break;
-		}
+			using Report = std::decay_t<decltype(report)>;
+			if constexpr (std::is_same_v<Report, OrderCancelReject> || std::is_same_v<Report, OrderCancelReplaceReject>)
+				OnOrderReject(report);
+			else
+				OnOrderChanged(report);
+		});
 	}
 
 	// Reconcile one state-changing report — accept, replace, cancel, trade, or a refused
@@ -301,24 +311,22 @@ public:
 
 			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
-			if (status == Execution::OrderStateStatus::Done && OnOrderDone)
-				OnOrderDone(clientOrderId);
-			else if (status == Execution::OrderStateStatus::Active && OnOrderQuantity)
-				OnOrderQuantity(clientOrderId, static_cast<int32_t>(report.LeavesQty));
+			if (status == Execution::OrderStateStatus::Done)
+				QueueDone(clientOrderId);
+			else
+				QueueQuantity(clientOrderId, static_cast<int32_t>(report.LeavesQty));
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportCancel>)
 		{
 			// Cancelled and done; whatever filled before the cancel stays filled.
 			status = Execution::OrderStateStatus::Done;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
-			if (OnOrderDone)
-				OnOrderDone(clientOrderId);
+			QueueDone(clientOrderId);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportReject>)
 		{
 			status = Execution::OrderStateStatus::Done;
-			if (OnOrderDone)
-				OnOrderDone(clientOrderId);
+			QueueDone(clientOrderId);
 			OnOrderRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
 				Execution::OrderRejectedSource::Exchange, orderProfile, {}, report.Text.ToString());
 		}
@@ -326,8 +334,7 @@ public:
 		{
 			if constexpr (std::is_same_v<Report, ExecutionReportModify>)
 				quantityFilled = SignedQuantity(report.CumQty, report.Side);
-			if (OnOrderLive)
-				OnOrderLive(clientOrderId, report.OrderID);
+			QueueLive(clientOrderId, report.OrderID);
 		}
 
 		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTime, report.OrderID);
@@ -399,6 +406,36 @@ private:
 			OrderRejected(rejected, text);
 	}
 
+	// ---- queue tracking (each call guards its optional callback, so the sites do not) ----
+
+	// The order, or its new resting price, went to the wire: pre-arm the tracker at that price.
+	void QueueSent(uint64_t clientOrderId, const Execution::OrderProfile& profile)
+	{
+		if (OnOrderSent)
+			OnOrderSent(clientOrderId, profile.Ticks, std::abs(profile.Quantity), profile.Sign() >= 0);
+	}
+
+	// The exchange named the order: arm the tracker with its exchange order id.
+	void QueueLive(uint64_t clientOrderId, uint64_t exchangeOrderId)
+	{
+		if (OnOrderLive)
+			OnOrderLive(clientOrderId, exchangeOrderId);
+	}
+
+	// Our remaining size changed (a partial fill).
+	void QueueQuantity(uint64_t clientOrderId, int32_t remainingQuantity)
+	{
+		if (OnOrderQuantity)
+			OnOrderQuantity(clientOrderId, remainingQuantity);
+	}
+
+	// The order is done — filled, cancelled, or rejected: disarm the tracker slot.
+	void QueueDone(uint64_t clientOrderId)
+	{
+		if (OnOrderDone)
+			OnOrderDone(clientOrderId);
+	}
+
 	// A refused cancel or replace (from the exchange or a dead session): the order stays
 	// working as it was. On a refused replace, re-arm the queue tracking at the still-acked
 	// price before publishing the rejection.
@@ -409,10 +446,8 @@ private:
 		const Execution::OrderProfile working = acked.OrderProfile;
 		if (action == Execution::OrderTargetAction::Amend && acked.ExchangeOrderId != 0 && working.Quantity != 0)
 		{
-			if (OnOrderSent)
-				OnOrderSent(clientOrderId, working.Ticks, std::abs(working.Quantity), working.Sign() >= 0);
-			if (OnOrderLive)
-				OnOrderLive(clientOrderId, acked.ExchangeOrderId);
+			QueueSent(clientOrderId, working);
+			QueueLive(clientOrderId, acked.ExchangeOrderId);
 		}
 		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refusedProfile, {}, text);
 	}
@@ -423,8 +458,7 @@ private:
 	{
 		const Execution::OrderTarget target = ReadOrderTarget ? ReadOrderTarget(clientOrderId) : Execution::OrderTarget{};
 		const bool valid = target.OrderHeader.OrderId == clientOrderId;
-		if (OnOrderDone)
-			OnOrderDone(clientOrderId);
+		QueueDone(clientOrderId);
 		OnOrderRejected(valid ? target.OrderHeader : MakeHeader(clientOrderId, 0), Execution::OrderTargetAction::Create,
 			Execution::OrderRejectedSource::Server, valid ? target.OrderProfile : Execution::OrderProfile{}, {},
 			"session down: order never reached the exchange");
