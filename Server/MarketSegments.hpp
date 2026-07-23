@@ -25,11 +25,11 @@ namespace Server
 
 // One market segment: its name, the venue identities it joins, and the machine resources it
 // owns.
-struct MarketSegment
+struct MarketSegmentAllocation
 {
 	std::string Name;               // what this segment is called, e.g. "S&P 500"
-	int32_t MarketSegmentID = 0;    // the order-entry gateway (iLink3 market segment)
-	int32_t Channel = 0;            // the market-data channel publishing its products
+	int32_t MarketSegmentId = 0;    // the order-entry gateway (iLink3 market segment)
+	int32_t ChannelId = 0;            // the market-data channel publishing its products
 	int32_t CoreGroupId = 0;        // the shared-memory channel strategies reach it on (1..7)
 	int32_t MarketDataCore = 0;     // the core its market-data thread pins to
 	int32_t ExecutionCore = 0;      // the core its execution thread (gateway owner) pins to
@@ -41,11 +41,11 @@ struct MarketSegment
 
 	struct glaze
 	{
-		using T = MarketSegment;
+		using T = MarketSegmentAllocation;
 		static constexpr auto value = glz::object(
 			"Name", &T::Name,
-			"MarketSegmentID", &T::MarketSegmentID,
-			"Channel", &T::Channel,
+			"MarketSegmentID", &T::MarketSegmentId,
+			"Channel", &T::ChannelId,
 			"CoreGroupId", &T::CoreGroupId,
 			"MarketDataCore", &T::MarketDataCore,
 			"ExecutionCore", &T::ExecutionCore);
@@ -55,7 +55,7 @@ struct MarketSegment
 // The full segment list, loaded from its own settings file.
 struct MarketSegments
 {
-	std::vector<MarketSegment> Segments;
+	std::vector<MarketSegmentAllocation> Segments;
 
 	// Check every segment is fully specified and the core groups are distinct and in range.
 	void Validate() const
@@ -65,15 +65,15 @@ struct MarketSegments
 			throw std::invalid_argument("MarketSegments: at least one segment is required");
 
 		// Step 2: Each fully specified, core groups distinct and in range.
-		for (const MarketSegment& segment : Segments)
+		for (const MarketSegmentAllocation& segment : Segments)
 		{
 			if (segment.Name.empty())
 				throw std::invalid_argument("MarketSegments: a segment needs a Name");
-			if (segment.MarketSegmentID <= 0 || segment.Channel <= 0)
+			if (segment.MarketSegmentId <= 0 || segment.ChannelId <= 0)
 				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentID and Channel");
 			if (segment.CoreGroupId < 1 || segment.CoreGroupId > 7)
 				throw std::invalid_argument("MarketSegments: CoreGroupId must be 1..7 (0 is admin)");
-			for (const MarketSegment& other : Segments)
+			for (const MarketSegmentAllocation& other : Segments)
 				if (&other != &segment && other.CoreGroupId == segment.CoreGroupId)
 					throw std::invalid_argument("MarketSegments: CoreGroupId " + std::to_string(segment.CoreGroupId) + " used twice");
 		}

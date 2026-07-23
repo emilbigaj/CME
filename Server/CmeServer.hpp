@@ -45,8 +45,7 @@
 namespace Server
 {
 
-template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver>
-class BasicCmeServer
+template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver> class BasicCmeServer
 {
 	// The gateway and router stamped for this server's transport.
 	using GatewayType = ILink3::BasicMarketSegmentGateway<Connection>;
@@ -54,9 +53,9 @@ class BasicCmeServer
 
 	// One running market segment: its settings, its venue connections, and the single producer,
 	// single consumer ring handing fresh subscriptions from the admin thread to the market-data thread.
-	struct Segment
+	struct MarketSegment
 	{
-		MarketSegment Config;
+		MarketSegmentAllocation Config;
 		std::unique_ptr<GatewayType> Gateway;
 		Mdp3::FeedArbitrator<MdReceiver> Receiver;   // the arbitrated incremental pair (B when configured)
 		MdReceiver SnapshotReceiver;                 // read only while any instrument awaits a snapshot
@@ -84,10 +83,10 @@ class BasicCmeServer
 	};
 
 	// Hand one queue-tracking command across a segment's ring.
-	static void PushQueueCommand(Segment& segment, const Mdp3::QueueTracker::Command& command)
+	static void PushQueueCommand(MarketSegment& segment, const Mdp3::QueueTracker::Command& command)
 	{
 		const uint32_t written = segment.QueueWritten.load(std::memory_order_relaxed);
-		segment.QueueCommands[written % Segment::QueueRingLength] = command;
+		segment.QueueCommands[written % MarketSegment::QueueRingLength] = command;
 		segment.QueueWritten.store(written + 1, std::memory_order_release);
 	}
 
@@ -101,7 +100,7 @@ class BasicCmeServer
 	// ---- the seam and the venue ----
 	Provider::Server _server;
 	ILink3::CmeLoggerManager _loggerManager;
-	std::vector<std::unique_ptr<Segment>> _segments;
+	std::vector<std::unique_ptr<MarketSegment>> _segments;
 	std::vector<const SecDef::Loaded*> _loadedByHeaderId;   // catalog order == header id
 	std::array<std::unique_ptr<RouterType>, 64> _routers;   // by instrument id
 
@@ -138,14 +137,14 @@ public:
 		};
 
 		// Step 4: One bundle per configured segment: the order gateway and its message log, the market-data receiver, and the book builder wired into the server.
-		for (const MarketSegment& segmentConfig : _marketSegments.Segments)
+		for (const MarketSegmentAllocation& segmentConfig : _marketSegments.Segments)
 		{
-			auto segment = std::make_unique<Segment>();
+			auto segment = std::make_unique<MarketSegment>();
 			segment->Config = segmentConfig;
 
 			ILink3::CmeLogger& logger = _loggerManager.NewLogger(
-				ILink3::CmeLoggerManager::LogDirectory("/mnt/S", _ilink3Config.Environment, segmentConfig.MarketSegmentID), segmentConfig.MarketSegmentID);
-			segment->Gateway = std::make_unique<GatewayType>(_ilink3Config, segmentConfig.MarketSegmentID, &logger,
+				ILink3::CmeLoggerManager::LogDirectory("/mnt/S", _ilink3Config.Environment, segmentConfig.MarketSegmentId), segmentConfig.MarketSegmentId);
+			segment->Gateway = std::make_unique<GatewayType>(_ilink3Config, segmentConfig.MarketSegmentId, &logger,
 				/*useSecondary*/ false, ILink3::SessionStore::Directory("/mnt/S", _ilink3Config.Environment));
 			segment->Gateway->OnBusinessMessage = [this](const ILink3::FramedMessage& message)
 			{
@@ -210,7 +209,7 @@ public:
 	// Test hook: kill every segment's connection without a Terminate, as a network failure would, so the reconnect path can be exercised end to end.
 	void DropConnections()
 	{
-		for (std::unique_ptr<Segment>& segment : _segments)
+		for (std::unique_ptr<MarketSegment>& segment : _segments)
 			segment->Gateway->DropConnection();
 	}
 
@@ -233,20 +232,20 @@ public:
 		_partyDetailsListId = RegisterParties();
 
 		// Step 3: Open every segment's connections — log on to the order gateway (a short receive limit lets a quiet connection hand control straight back) and join the incremental feed.
-		for (std::unique_ptr<Segment>& segment : _segments)
+		for (std::unique_ptr<MarketSegment>& segment : _segments)
 		{
 			segment->Gateway->Connect();
 			if (!segment->Gateway->Logon())
-				throw std::runtime_error("CmeServer: logon failed on segment " + std::to_string(segment->Config.MarketSegmentID));
+				throw std::runtime_error("CmeServer: logon failed on segment " + std::to_string(segment->Config.MarketSegmentId));
 			segment->Gateway->SetPartyDetailsListId(_partyDetailsListId);
 			segment->Gateway->SetReceiveTimeout(1);
 
-			const Mdp3::Channel* channel = _channels.FindChannel(segment->Config.Channel);
+			const Mdp3::Channel* channel = _channels.FindChannel(segment->Config.ChannelId);
 			if (channel == nullptr)
-				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.Channel) + " not in the channel configuration");
+				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.ChannelId) + " not in the channel configuration");
 			const Mdp3::Connection* feed = channel->Find("I", 'A');
 			if (feed == nullptr)
-				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.Channel) + " has no incremental feed");
+				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.ChannelId) + " has no incremental feed");
 			segment->Receiver.A.Join(feed->Ip, feed->Port, _config.MarketDataInterfaceIp);
 			const Mdp3::Connection* feedB = channel->Find("I", 'B');
 			if (!_config.MarketDataInterfaceIpB.empty() && feedB != nullptr)
@@ -256,10 +255,10 @@ public:
 			}
 			const Mdp3::Connection* snapshotFeed = channel->Find("S", 'A');
 			if (snapshotFeed == nullptr)
-				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.Channel) + " has no snapshot feed");
+				throw std::runtime_error("CmeServer: channel " + std::to_string(segment->Config.ChannelId) + " has no snapshot feed");
 			segment->SnapshotReceiver.Join(snapshotFeed->Ip, snapshotFeed->Port, _config.MarketDataInterfaceIp, /*recvTimeoutMilliseconds*/ 1);
 
-			std::cout << "CmeServer: " << segment->Config.Name << " (segment " << segment->Config.MarketSegmentID
+			std::cout << "CmeServer: " << segment->Config.Name << " (segment " << segment->Config.MarketSegmentId
 			          << ") up — gateway session open, market data " << feed->Id
 			          << " (" << feed->Ip << ":" << feed->Port << "), core group " << segment->Config.CoreGroupId << "\n";
 		}
@@ -276,9 +275,9 @@ public:
 		}));
 
 		// Step 5: Per segment, the two pinned owners: market data and execution.
-		for (std::unique_ptr<Segment>& segmentPtr : _segments)
+		for (std::unique_ptr<MarketSegment>& segmentPtr : _segments)
 		{
-			Segment* segment = segmentPtr.get();
+			MarketSegment* segment = segmentPtr.get();
 			_threads.emplace_back([this, segment]()
 			{
 				Pin(segment->Config.MarketDataCore);
@@ -301,7 +300,7 @@ public:
 				thread.join();
 		_threads.clear();
 
-		for (std::unique_ptr<Segment>& segment : _segments)
+		for (std::unique_ptr<MarketSegment>& segment : _segments)
 		{
 			if (segment->Gateway->State() == ILink3::SessionState::Established)
 				segment->Gateway->Disconnect();
@@ -320,7 +319,7 @@ private:
 		header.ServerName = Tools::String128(Provider::ServerContext::GetDirectoryPath(config.ServerName).string());
 		header.InstrumentsCapacity = static_cast<int32_t>(secdef.Instruments().size()) + 1024;
 		header.CoreGroupIds.Set(Socket::SocketChannel::Admin);
-		for (const MarketSegment& segment : marketSegments.Segments)
+		for (const MarketSegmentAllocation& segment : marketSegments.Segments)
 			header.CoreGroupIds.Set(segment.CoreGroupId);
 		return header;
 	}
@@ -361,7 +360,7 @@ private:
 	{
 		for (const SecDef::Loaded& loaded : _secdef.Instruments())
 		{
-			const MarketSegment* segment = FindSegment(loaded.MarketSegmentID);
+			const MarketSegmentAllocation* segment = FindSegment(loaded.MarketSegmentID);
 			Data::InstrumentHeader128 header = loaded.Header;
 			header.Base.CoreGroupId = segment != nullptr ? static_cast<uint8_t>(segment->CoreGroupId) : uint8_t(0);
 			_server.OnInstrumentHeader(header);
@@ -370,18 +369,18 @@ private:
 		std::cout << "CmeServer: committed " << _loadedByHeaderId.size() << " instruments to the catalog.\n";
 	}
 
-	const MarketSegment* FindSegment(int32_t marketSegmentId) const
+	const MarketSegmentAllocation* FindSegment(int32_t marketSegmentId) const
 	{
-		for (const MarketSegment& segment : _marketSegments.Segments)
-			if (segment.MarketSegmentID == marketSegmentId)
+		for (const MarketSegmentAllocation& segment : _marketSegments.Segments)
+			if (segment.MarketSegmentId == marketSegmentId)
 				return &segment;
 		return nullptr;
 	}
 
-	Segment* FindSegmentBundle(int32_t marketSegmentId)
+	MarketSegment* FindSegmentBundle(int32_t marketSegmentId)
 	{
-		for (std::unique_ptr<Segment>& segment : _segments)
-			if (segment->Config.MarketSegmentID == marketSegmentId)
+		for (std::unique_ptr<MarketSegment>& segment : _segments)
+			if (segment->Config.MarketSegmentId == marketSegmentId)
 				return segment.get();
 		return nullptr;
 	}
@@ -395,7 +394,7 @@ private:
 
 		// Step 2: Only instruments on a served segment become tradeable.
 		const SecDef::Loaded& loaded = *_loadedByHeaderId[static_cast<size_t>(allocate.InstrumentHeaderId)];
-		Segment* segment = FindSegmentBundle(loaded.MarketSegmentID);
+		MarketSegment* segment = FindSegmentBundle(loaded.MarketSegmentID);
 		if (segment == nullptr)
 		{
 			std::cout << "CmeServer: instrument " << allocate.InstrumentId << " (SecurityID " << loaded.SecurityID
@@ -406,9 +405,9 @@ private:
 		// Step 3: The order router, its events flowing back into the server.
 		const double tickSize = loaded.Header.AsInstrumentHeader().TickSize;
 		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID, segment->Gateway.get(), tickSize, loaded.DisplayFactor, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
-		router->OrderState = [this](const Execution::OrderState& orderState)
+		router->OrderState = [this](const Execution::OrderState& state)
 		{
-			Execution::OrderState copy = orderState;
+			Execution::OrderState copy = state;
 			_server.OnOrderState(copy);
 		};
 		router->OnFill = [this](const Execution::Fill& fill)
@@ -416,9 +415,9 @@ private:
 			Execution::Fill copy = fill;
 			_server.OnFill(copy);
 		};
-		router->OrderRejected = [this](const Execution::OrderRejected& orderRejected, const std::string& text)
+		router->OrderRejected = [this](const Execution::OrderRejected& rejected, const std::string& text)
 		{
-			Execution::OrderRejected copy = orderRejected;
+			Execution::OrderRejected copy = rejected;
 			_server.OnOrderRejected(copy, text);
 		};
 		// The last acked state, for attributing fills — durable across router restarts.
@@ -427,7 +426,7 @@ private:
 			return _server.Context().GetOrderState(Execution::OrderIdAllocator::GetGlobalIndex(clientOrderId)).GetReadonlyRef();
 		};
 		// Step 3b: The order lifecycle feeds the queue tracker across the segment's ring — sent pre-arms at the price, live reconciles, partial fills shrink our size, done frees the slot.
-		Segment* segmentPointer = segment;
+		MarketSegment* segmentPointer = segment;
 		const int32_t securityId = loaded.SecurityID;
 		const int32_t instrumentId = allocate.InstrumentId;
 		router->OnOrderSent = [segmentPointer, securityId, instrumentId](uint64_t clientOrderId, int32_t ticks, int32_t quantity, bool isBid)
@@ -470,8 +469,8 @@ private:
 
 		// Step 4: Hand the market-data subscription to the segment's market-data thread.
 		const uint32_t written = segment->SubscriptionsWritten.load(std::memory_order_relaxed);
-		segment->Subscriptions[written % Segment::SubscriptionRingLength] =
-			typename Segment::Subscription{loaded.SecurityID, allocate.InstrumentId, tickSize, loaded.DisplayFactor};
+		segment->Subscriptions[written % MarketSegment::SubscriptionRingLength] =
+			typename MarketSegment::Subscription{loaded.SecurityID, allocate.InstrumentId, tickSize, loaded.DisplayFactor};
 		segment->SubscriptionsWritten.store(written + 1, std::memory_order_release);
 
 		std::cout << "CmeServer: instrument " << allocate.InstrumentId << " -> SecurityID "
@@ -479,7 +478,7 @@ private:
 	}
 
 	// The market-data owner: adopt fresh subscriptions, then pump the feed into the books.
-	void RunMarketData(Segment& segment)
+	void RunMarketData(MarketSegment& segment)
 	{
 		std::array<uint8_t, 65536> buffer{};
 		while (_running.load(std::memory_order_relaxed))
@@ -489,13 +488,13 @@ private:
 				// Step 1: Adopt any subscriptions the admin thread handed over.
 				while (segment.SubscriptionsRead != segment.SubscriptionsWritten.load(std::memory_order_acquire))
 				{
-					const typename Segment::Subscription& subscription = segment.Subscriptions[segment.SubscriptionsRead % Segment::SubscriptionRingLength];
+					const typename MarketSegment::Subscription& subscription = segment.Subscriptions[segment.SubscriptionsRead % MarketSegment::SubscriptionRingLength];
 					segment.Books.Subscribe(subscription.SecurityID, subscription.InstrumentId, subscription.TickSize, subscription.DisplayFactor);
 					++segment.SubscriptionsRead;
 				}
 				while (segment.QueueRead != segment.QueueWritten.load(std::memory_order_acquire))
 				{
-					segment.Books.Queue.Apply(segment.QueueCommands[segment.QueueRead % Segment::QueueRingLength]);
+					segment.Books.Queue.Apply(segment.QueueCommands[segment.QueueRead % MarketSegment::QueueRingLength]);
 					++segment.QueueRead;
 				}
 
@@ -517,7 +516,7 @@ private:
 	}
 
 	// The execution owner: drain order targets, poll the gateway, and bring a dropped session back — targets keep draining while it is down, the routers rejecting them straight back so strategies always know where they stand.
-	void RunExecution(Segment& segment)
+	void RunExecution(MarketSegment& segment)
 	{
 		while (_running.load(std::memory_order_relaxed))
 		{
@@ -532,14 +531,14 @@ private:
 	}
 
 	// One paced reconnect attempt for a dropped session: drain the bounded recovery replay, re-apply the party registration, then fail any order whose send died with the old connection (its acknowledgment would have replayed by now).
-	void MaybeReconnect(Segment& segment)
+	void MaybeReconnect(MarketSegment& segment)
 	{
 		// Step 1: Pace the attempts — CME refuses an immediate reconnect while it tears the old session down; the address alternation covers primary and backup.
 		const int64_t now = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 		if (now < segment.NextReconnectNanos)
 			return;
 		segment.NextReconnectNanos = now + 1'000'000'000LL;
-		std::cout << "CmeServer: segment " << segment.Config.MarketSegmentID << " session down; reconnecting...\n";
+		std::cout << "CmeServer: segment " << segment.Config.MarketSegmentId << " session down; reconnecting...\n";
 		if (!segment.Gateway->TryReconnect())
 			return;
 
@@ -555,30 +554,30 @@ private:
 	}
 
 	// After a reconnect's replay, fail any order the exchange never saw — server-acked (Active) but carrying no exchange order id, since an acknowledged one would have replayed by now — by scanning the shared order states (the router keeps none); a cold path.
-	void SweepUnacknowledged(Segment& segment)
+	void SweepUnacknowledged(MarketSegment& segment)
 	{
 		const int32_t capacity = _server.Context().ServerHeader().GetReadonlyRef().OrdersCapacity();
 		int32_t swept = 0;
 		for (int32_t index = 0; index < capacity; ++index)
 		{
-			const Execution::OrderState orderState = _server.Context().GetOrderState(index).GetReadonlyRef();
-			if (orderState.OrderStateStatus != Execution::OrderStateStatus::Active
-			 || orderState.ExchangeOrderId != 0 || orderState.OrderHeader.OrderId == uint64_t{0})
+			const Execution::OrderState state = _server.Context().GetOrderState(index).GetReadonlyRef();
+			if (state.OrderStateStatus != Execution::OrderStateStatus::Active
+			 || state.ExchangeOrderId != 0 || state.OrderHeader.OrderId == uint64_t{0})
 				continue;
-			const int32_t instrumentId = orderState.OrderHeader.OrderId.InstrumentId();
+			const int32_t instrumentId = state.OrderHeader.OrderId.InstrumentId();
 			if (static_cast<size_t>(instrumentId) >= _routers.size() || _routers[static_cast<size_t>(instrumentId)] == nullptr || _routers[static_cast<size_t>(instrumentId)]->GatewayUsed() != segment.Gateway.get())
 				continue;
-			Execution::OrderRejected orderRejected{};
-			orderRejected.OrderHeader = orderState.OrderHeader;
-			orderRejected.OrderTargetAction = Execution::OrderTargetAction::Create;
-			orderRejected.OrderRejectedSource = Execution::OrderRejectedSource::Server;
-			orderRejected.OrderProfile = orderState.OrderProfile;
-			_server.OnOrderRejected(orderRejected, "session down: order never reached the exchange");
+			Execution::OrderRejected rejected{};
+			rejected.OrderHeader = state.OrderHeader;
+			rejected.OrderTargetAction = Execution::OrderTargetAction::Create;
+			rejected.OrderRejectedSource = Execution::OrderRejectedSource::Server;
+			rejected.OrderProfile = state.OrderProfile;
+			_server.OnOrderRejected(rejected, "session down: order never reached the exchange");
 			++swept;
 		}
 		if (swept > 0)
 			std::cout << "CmeServer: failed " << swept << " orders the exchange never saw on segment "
-			          << segment.Config.MarketSegmentID << ".\n";
+			          << segment.Config.MarketSegmentId << ".\n";
 	}
 
 	// Pin the calling thread to its segment core at real-time priority; degrade loudly but keep running where the machine refuses (an unprivileged test run).
@@ -596,8 +595,7 @@ private:
 	}
 
 	// Run one service-loop pass, reporting anything thrown to the alert wiring.
-	template <typename Action>
-	void Guarded(const Action& action)
+	template <typename Action> void Guarded(const Action& action)
 	{
 		try
 		{
