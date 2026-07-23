@@ -220,7 +220,7 @@ public:
 		if (!sent)
 		{
 			if (isCreate)
-				FailUnsent(clientOrderId);
+				FailUnsent(target);
 			else
 				RejectModify(clientOrderId, action, "session down: request not sent",
 					target.OrderHeader.Seq, target.OrderProfile);
@@ -266,7 +266,7 @@ public:
 		{
 			using Report = std::decay_t<decltype(report)>;
 			if constexpr (std::is_same_v<Report, OrderCancelReject> || std::is_same_v<Report, OrderCancelReplaceReject>)
-				OnOrderReject(report);
+				OnOrderChangeRejected(report);
 			else
 				OnOrderChanged(report);
 		});
@@ -345,7 +345,7 @@ public:
 	// the exact target refused goes back (the report carries no price/size, so the refused
 	// profile is the saved request's, else the still-working acked profile).
 	template <typename Report>
-	void OnOrderReject(const Report& report)
+	void OnOrderChangeRejected(const Report& report)
 	{
 		uint64_t clientOrderId = 0;
 		if (!TryParseClientOrderId(report.ClOrdID, clientOrderId))
@@ -453,14 +453,14 @@ private:
 	}
 
 	// An order the exchange never saw (its send died with the connection): disarm the queue
-	// tracking and reject the exact target so the strategy can decide again.
-	void FailUnsent(uint64_t clientOrderId)
+	// tracking and reject the exact target so the strategy can decide again. The sole caller —
+	// a create that failed to send — hands over the very target it tried, so nothing is looked up.
+	void FailUnsent(const Execution::OrderTarget& target)
 	{
-		const Execution::OrderTarget target = ReadOrderTarget ? ReadOrderTarget(clientOrderId) : Execution::OrderTarget{};
-		const bool valid = target.OrderHeader.OrderId == clientOrderId;
+		const uint64_t clientOrderId = target.OrderHeader.OrderId;
 		QueueDone(clientOrderId);
-		OnOrderRejected(valid ? target.OrderHeader : MakeHeader(clientOrderId, 0), Execution::OrderTargetAction::Create,
-			Execution::OrderRejectedSource::Server, valid ? target.OrderProfile : Execution::OrderProfile{}, {},
+		OnOrderRejected(target.OrderHeader, Execution::OrderTargetAction::Create,
+			Execution::OrderRejectedSource::Server, target.OrderProfile, {},
 			"session down: order never reached the exchange");
 	}
 
