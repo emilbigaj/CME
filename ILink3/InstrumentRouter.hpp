@@ -68,16 +68,16 @@ template <typename Gateway> class BasicInstrumentRouter
 		uint64_t _readIndex = 0;
 
 	public:
-		// Remember what `requestId` asked for; always claims the next slot.
-		void Push(uint64_t requestId, int32_t seq, Execution::OrderProfile profile)
+		// Remember what `orderRequestId` asked for; always claims the next slot.
+		void Push(uint64_t orderRequestId, int32_t seq, Execution::OrderProfile profile)
 		{
-			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{requestId, seq, profile};
+			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{orderRequestId, seq, profile};
 			++_writeIndex;
 		}
 
-		// Find `requestId`, hand back its request, and free the slot; empty on a miss. The
+		// Find `orderRequestId`, hand back its request, and free the slot; empty on a miss. The
 		// scan is bounded by the genuinely outstanding window.
-		OrderRequest Take(uint64_t requestId)
+		OrderRequest Take(uint64_t orderRequestId)
 		{
 			// Step 1: A lapped ring has lost its oldest entries; never scan what is gone.
 			if (_writeIndex - _readIndex > Capacity)
@@ -87,7 +87,7 @@ template <typename Gateway> class BasicInstrumentRouter
 			for (uint64_t index = _readIndex; index < _writeIndex; ++index)
 			{
 				OrderRequest& entry = _entries[index & (Capacity - 1)];
-				if (entry.RequestId == requestId && requestId != 0)
+				if (entry.RequestId == orderRequestId && orderRequestId != 0)
 				{
 					const OrderRequest taken = entry;
 					entry.RequestId = 0;   // taken
@@ -154,20 +154,20 @@ public:
 		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
 		const int64_t priceMantissa = _tickDivision.ToPriceMantissa(target.OrderProfile.Ticks);
 		const uint64_t exchangeOrderId = acked.ExchangeOrderId != 0 ? acked.ExchangeOrderId : UINT64_MAX;
-		const bool isManual = !target.OrderHeader.OrderId.IsAlgoOrder();
-		const uint64_t requestId = _gateway->NextOrderRequestId();
-		_requests.Push(requestId, target.OrderHeader.Seq, target.OrderProfile);
+		const bool isAlgoOrder = target.OrderHeader.OrderId.IsAlgoOrder();
+		const uint64_t orderRequestId = _gateway->NextOrderRequestId();
+		_requests.Push(orderRequestId, target.OrderHeader.Seq, target.OrderProfile);
 		if (!isCancel)
 			QueueSent(clientOrderId, target.OrderProfile);
 
 		// Step 2: Build and send this action's wire message.
 		bool sent = false;
 		if (isCreate)
-			sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa, clientOrderId, _senderId, 0, requestId, _location, isManual));
+			sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa, clientOrderId, _senderId, 0, orderRequestId, _location, !isAlgoOrder));
 		else if (isCancel)
-			sent = _gateway->SendOrder(NewCancel(_securityId, side, exchangeOrderId, clientOrderId, _senderId, requestId, _location, isManual));
+			sent = _gateway->SendOrder(NewCancel(_securityId, side, exchangeOrderId, clientOrderId, _senderId, orderRequestId, _location, !isAlgoOrder));
 		else
-			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId, quantity, priceMantissa, clientOrderId, _senderId, requestId, _location, isManual));
+			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId, quantity, priceMantissa, clientOrderId, _senderId, orderRequestId, _location, !isAlgoOrder));
 
 		// Step 3: A failed send means the session is down and the exchange never saw the message.
 		if (!sent)
