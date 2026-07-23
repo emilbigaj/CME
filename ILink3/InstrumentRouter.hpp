@@ -213,23 +213,14 @@ public:
 		// Step 4: A failed send means the session is down and the exchange never saw the message.
 		if (!sent)
 		{
+			// The session is down; the request never reached the exchange. Settle the queue
+			// tracker — a create disarms its pre-arm, a replace rolls back to the still-working
+			// price (a cancel pre-armed nothing) — then reject the exact target the same way.
 			if (isCreate)
-			{
-				// A create that never reached the wire: disarm the tracker and reject the exact
-				// target so the strategy can decide again.
 				QueueDone(clientOrderId);
-				OnOrderRejected(target.OrderHeader, Execution::OrderTargetAction::Create,
-					Execution::OrderRejectedSource::Server, target.OrderProfile, {},
-					"session down: order never reached the exchange");
-			}
 			else
-			{
-				// A cancel/replace that never reached the wire: the order stays working; a replace
-				// rolls the queue tracker back to the still-working price.
 				RearmQueue(clientOrderId, action, acked.OrderProfile, acked.ExchangeOrderId);
-				OnOrderRejected(MakeHeader(clientOrderId, target.OrderHeader.Seq), action,
-					Execution::OrderRejectedSource::Exchange, target.OrderProfile, {}, "session down: request not sent");
-			}
+			OnOrderRejected(target.OrderHeader, action, Execution::OrderRejectedSource::Server, target.OrderProfile, {}, "session down: request never reached the exchange");
 		}
 	}
 
