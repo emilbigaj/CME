@@ -42,7 +42,8 @@ enum class SessionState : uint8_t
 	Established = 2,     // logged in; the sequenced session is open
 };
 
-template <typename Connection> class BasicMarketSegmentGateway
+template <typename Connection>
+class BasicMarketSegmentGateway
 {
 	// ---- fixed configuration (set once at construction) ----
 	ILink3Config _config;
@@ -308,7 +309,8 @@ public:
 	}
 
 	// Send one order-management message (new, cancel, or replace); the caller fills the order details and the gateway stamps the party id, sequence, and send time. An on-demand session first sends a PartyDetailsDefinitionRequest (id 0) that CME applies to what follows. False if the session is not open.
-	template <typename Message> bool SendOrder(Message message)
+	template <typename Message>
+	bool SendOrder(Message message)
 	{
 		// Step 1: Only send on an open session.
 		if (_state != SessionState::Established)

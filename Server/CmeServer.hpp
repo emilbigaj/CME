@@ -45,7 +45,8 @@
 namespace Server
 {
 
-template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver> class BasicCmeServer
+template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver>
+class BasicCmeServer
 {
 	// The gateway and router stamped for this server's transport.
 	using GatewayType = ILink3::BasicMarketSegmentGateway<Connection>;
@@ -595,7 +596,8 @@ private:
 	}
 
 	// Run one service-loop pass, reporting anything thrown to the alert wiring.
-	template <typename Action> void Guarded(const Action& action)
+	template <typename Action>
+	void Guarded(const Action& action)
 	{
 		try
 		{

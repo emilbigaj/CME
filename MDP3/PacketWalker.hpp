@@ -28,7 +28,8 @@ struct MessageView
 	const uint8_t* Body = nullptr;   // first byte past the message header
 
 	// Reinterpret the body as a generated struct. The caller must have checked TemplateId.
-	template <typename T> const T* As() const
+	template <typename T>
+	const T* As() const
 	{
 		return reinterpret_cast<const T*>(Body);
 	}

@@ -16,7 +16,8 @@
 namespace Mdp3
 {
 
-template <typename Receiver> class FeedArbitrator
+template <typename Receiver>
+class FeedArbitrator
 {
 	uint32_t _lastDelivered = 0;   // newest packet sequence handed to the caller
 	bool _pollBFirst = false;      // alternates, so neither side is structurally favored

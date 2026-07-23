@@ -34,7 +34,8 @@
 namespace ILink3
 {
 
-template <typename Gateway> class BasicInstrumentRouter
+template <typename Gateway>
+class BasicInstrumentRouter
 {
 	// ---- fixed identity + routing (set once) ----
 	int32_t _instrumentId;                 // the server's compact id for this instrument
@@ -184,7 +185,8 @@ public:
 	// Decode this message as its concrete report type and hand it to `visit`; false if not an
 	// execution report. The one runtime-to-compile-time dispatch; visit is a template parameter,
 	// so it inlines into the switch (no indirect call, no copy).
-	template <typename Visitor> static bool VisitReport(const FramedMessage& message, Visitor&& visit)
+	template <typename Visitor>
+	static bool VisitReport(const FramedMessage& message, Visitor&& visit)
 	{
 		switch (message.TemplateId)
 		{
@@ -384,7 +386,8 @@ private:
 	// ---- helpers ----
 
 	// A no-copy view over a fixed-width text field, up to its first null.
-	template <size_t N> static std::string_view TextView(const Tools::StringN<N>& field)
+	template <size_t N>
+	static std::string_view TextView(const Tools::StringN<N>& field)
 	{
 		size_t length = 0;
 		while (length < N && field.Chars[length] != 0) ++length;

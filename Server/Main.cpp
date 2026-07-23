@@ -29,7 +29,8 @@ static void OnStopSignal(int)
 }
 
 // Bring one server flavor up and run it until asked to stop.
-template <typename ServerType> static int Run(const Server::CmeServerConfig& config, const Server::MarketSegments& marketSegments, const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef, const Mdp3::ChannelConfig& channels)
+template <typename ServerType>
+static int Run(const Server::CmeServerConfig& config, const Server::MarketSegments& marketSegments, const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef, const Mdp3::ChannelConfig& channels)
 {
 	// Step 1: The trading server — shared-memory hub, full instrument catalog, one gateway + market-data channel per segment.
 	ServerType server(config, marketSegments, ilink3Config, secdef, channels);

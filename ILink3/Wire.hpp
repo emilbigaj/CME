@@ -138,7 +138,8 @@ inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId
 }
 
 // Set every shared optional order field to its "not present" sentinel in one place, so a zero mistaken for a real price or quantity can only go wrong here.
-template <typename Order> void SetUnusedOptionalFields(Order& order)
+template <typename Order>
+void SetUnusedOptionalFields(Order& order)
 {
 	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
 	constexpr uint32_t QuantityNull = UINT32_MAX;     // optional quantity not present
@@ -317,7 +318,8 @@ struct FramedMessage
 	size_t TotalLength = 0;          // whole message size, so the caller can advance past it
 
 	// Reinterpret the body as a generated struct; the caller must have checked the template id first.
-	template <typename T> const T* As() const
+	template <typename T>
+	const T* As() const
 	{
 		return reinterpret_cast<const T*>(Body);
 	}
