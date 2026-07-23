@@ -76,7 +76,7 @@ int main(int argc, char** argv)
 		// Step 4: Build the trading gateway and print each business reply it hands back.
 		ILink3::MarketSegmentGateway gateway(config, marketSegmentId, &logger);
 		int replyCount = 0;
-		gateway.OnBusinessMessage = [&](const ILink3::FramedMessage& message)
+		gateway.BusinessMessage = [&](const ILink3::FramedMessage& message)
 		{
 			std::cout << "\nCME replied with " << ILink3::ToObjectType(message.TemplateId) << ":\n"
 			          << ILink3::ToJsonLine(message.TemplateId, message.Body) << "\n";

@@ -88,7 +88,7 @@ class BasicMarketSegmentGateway
 
 public:
 	// Called for each received business message; session-layer messages are handled internally and never reach here.
-	std::function<void(const FramedMessage&)> OnBusinessMessage;
+	std::function<void(const FramedMessage&)> BusinessMessage;
 
 	// Build a gateway for one market segment; a session directory makes it persistent (a restart resumes the same session), otherwise every logon starts fresh.
 	BasicMarketSegmentGateway(const ILink3Config& config, int32_t marketSegmentId, CmeLogger* logger, bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
@@ -532,8 +532,8 @@ private:
 		FramedMessage message{};
 		while (TryFrame(std::span<const uint8_t>(_holdback).subspan(consumed), message))
 		{
-			if (OnBusinessMessage)
-				OnBusinessMessage(message);
+			if (BusinessMessage)
+				BusinessMessage(message);
 			++_inboundSeqNo;
 			PersistSequences();
 			consumed += message.TotalLength;
@@ -616,8 +616,8 @@ private:
 				std::memcpy(&sequenceNumber, message.Body, sizeof(sequenceNumber));
 				if (_replayBelowSeq != 0 && sequenceNumber < _replayBelowSeq)
 				{
-					if (OnBusinessMessage)
-						OnBusinessMessage(message);
+					if (BusinessMessage)
+						BusinessMessage(message);
 					if (_batchEnd != 0 && sequenceNumber + 1 >= _batchEnd)
 						RequestNextRetransmitBatch();
 				}
@@ -636,8 +636,8 @@ private:
 				}
 				else
 				{
-					if (OnBusinessMessage)
-						OnBusinessMessage(message);
+					if (BusinessMessage)
+						BusinessMessage(message);
 					++_inboundSeqNo;
 					PersistSequences();
 				}

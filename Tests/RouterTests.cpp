@@ -76,7 +76,7 @@ int main(int argc, char** argv)
 		};
 
 		// Step 4: Feed every execution report the gateway hands back into the router.
-		gateway.OnBusinessMessage = [&](const ILink3::FramedMessage& message)
+		gateway.BusinessMessage = [&](const ILink3::FramedMessage& message)
 		{
 			router.OnExecutionReport(message);
 		};

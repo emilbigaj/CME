@@ -146,9 +146,9 @@ public:
 				ILink3::CmeLoggerManager::LogDirectory("/mnt/S", _ilink3Config.Environment, segmentConfig.MarketSegmentId), segmentConfig.MarketSegmentId);
 			segment->Gateway = std::make_unique<GatewayType>(_ilink3Config, segmentConfig.MarketSegmentId, &logger,
 				/*useSecondary*/ false, ILink3::SessionStore::Directory("/mnt/S", _ilink3Config.Environment));
-			segment->Gateway->OnBusinessMessage = [this](const ILink3::FramedMessage& message)
+			segment->Gateway->BusinessMessage = [this](const ILink3::FramedMessage& message)
 			{
-				DispatchExecutionReport(message);
+				OnBusinessMessage(message);
 			};
 
 			segment->Books.OnMarketByPrice = [this](Data::MarketByPrice& marketByPrice, std::span<uint8_t> span)
@@ -410,7 +410,7 @@ private:
 			Execution::OrderState copy = state;
 			_server.OnOrderState(copy);
 		};
-		router->OnFill = [this](const Execution::Fill& fill)
+		router->Fill = [this](const Execution::Fill& fill)
 		{
 			Execution::Fill copy = fill;
 			_server.OnFill(copy);
@@ -429,7 +429,7 @@ private:
 		MarketSegment* segmentPointer = segment;
 		const int32_t securityId = loaded.SecurityID;
 		const int32_t instrumentId = allocate.InstrumentId;
-		router->OnOrderSent = [segmentPointer, securityId, instrumentId](uint64_t clientOrderId, int32_t ticks, int32_t quantity, bool isBid)
+		router->OrderSent = [segmentPointer, securityId, instrumentId](uint64_t clientOrderId, int32_t ticks, int32_t quantity, bool isBid)
 		{
 			Mdp3::QueueTracker::Command command{};
 			command.Kind = Mdp3::QueueTracker::CommandKind::PreArm;
@@ -441,7 +441,7 @@ private:
 			command.ClientOrderId = clientOrderId;
 			PushQueueCommand(*segmentPointer, command);
 		};
-		router->OnOrderLive = [segmentPointer](uint64_t clientOrderId, uint64_t exchangeOrderId)
+		router->OrderLive = [segmentPointer](uint64_t clientOrderId, uint64_t exchangeOrderId)
 		{
 			Mdp3::QueueTracker::Command command{};
 			command.Kind = Mdp3::QueueTracker::CommandKind::Arm;
@@ -449,7 +449,7 @@ private:
 			command.ExchangeOrderID = exchangeOrderId;
 			PushQueueCommand(*segmentPointer, command);
 		};
-		router->OnOrderQuantity = [segmentPointer](uint64_t clientOrderId, int32_t remainingQuantity)
+		router->OrderQuantity = [segmentPointer](uint64_t clientOrderId, int32_t remainingQuantity)
 		{
 			Mdp3::QueueTracker::Command command{};
 			command.Kind = Mdp3::QueueTracker::CommandKind::OwnQuantity;
@@ -457,7 +457,7 @@ private:
 			command.ClientOrderId = clientOrderId;
 			PushQueueCommand(*segmentPointer, command);
 		};
-		router->OnOrderDone = [segmentPointer](uint64_t clientOrderId)
+		router->OrderDone = [segmentPointer](uint64_t clientOrderId)
 		{
 			Mdp3::QueueTracker::Command command{};
 			command.Kind = Mdp3::QueueTracker::CommandKind::Disarm;
@@ -610,7 +610,7 @@ private:
 	}
 
 	// Route one execution report to its instrument's router (the client order id carries the instrument id); reports with no per-order id are only logged.
-	void DispatchExecutionReport(const ILink3::FramedMessage& message)
+	void OnBusinessMessage(const ILink3::FramedMessage& message)
 	{
 		uint64_t clientOrderId = 0;
 		if (RouterType::TryGetClientOrderId(message, clientOrderId))

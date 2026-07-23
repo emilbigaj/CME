@@ -118,16 +118,16 @@ public:
 	// The server events this router publishes; the owner wires them to the server (or a test printer).
 	std::function<void(const Execution::OrderState&)> OrderState;
 	std::function<void(const Execution::OrderRejected&, const std::string&)> OrderRejected;
-	std::function<void(const Execution::Fill&)> OnFill;
+	std::function<void(const Execution::Fill&)> Fill;
 
 	// Wired by the owner: the last acked order state for a client order id (a fill's durable truth).
 	std::function<Execution::OrderState(uint64_t clientOrderId)> ReadOrderState;
 
 	// The order-lifecycle moments the queue tracker cares about: sent, live, size-changed, done.
-	std::function<void(uint64_t clientOrderId, int32_t ticks, int32_t quantity, bool isBid)> OnOrderSent;
-	std::function<void(uint64_t clientOrderId, uint64_t exchangeOrderId)> OnOrderLive;
-	std::function<void(uint64_t clientOrderId, int32_t remainingQuantity)> OnOrderQuantity;
-	std::function<void(uint64_t clientOrderId)> OnOrderDone;
+	std::function<void(uint64_t clientOrderId, int32_t ticks, int32_t quantity, bool isBid)> OrderSent;
+	std::function<void(uint64_t clientOrderId, uint64_t exchangeOrderId)> OrderLive;
+	std::function<void(uint64_t clientOrderId, int32_t remainingQuantity)> OrderQuantity;
+	std::function<void(uint64_t clientOrderId)> OrderDone;
 
 	BasicInstrumentRouter(int32_t instrumentId, int32_t securityId, Gateway* gateway, double tickSize, double displayFactor, const std::string& senderId, const std::string& location)
 		: _instrumentId(instrumentId), _securityId(securityId), _gateway(gateway), _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)), _senderId(senderId), _location(location)
@@ -159,7 +159,7 @@ public:
 		const uint64_t orderRequestId = _gateway->NextOrderRequestId();
 		_requests.Push(orderRequestId, orderTarget.OrderHeader.Seq, orderTarget.OrderProfile);
 		if (!isCancel)
-			QueueSent(clientOrderId, orderTarget.OrderProfile);
+			OnOrderSent(clientOrderId, orderTarget.OrderProfile);
 
 		// Step 2: Build and send this action's wire message.
 		bool sent = false;
@@ -175,7 +175,7 @@ public:
 		{
 			// Settle the queue tracker — disarm a create, roll a replace back — then reject.
 			if (isCreate)
-				QueueDone(clientOrderId);
+				OnOrderDone(clientOrderId);
 			else
 				RearmQueue(clientOrderId, action, acked.OrderProfile, acked.ExchangeOrderId);
 			OnOrderRejected(orderTarget.OrderHeader, action, Execution::OrderRejectedSource::Server, orderTarget.OrderProfile, {}, "session down: request never reached the exchange");
@@ -250,27 +250,27 @@ public:
 			fill.FillType = report.AggressorIndicator == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
 			fill.FillId = report.SideTradeID;   // the exchange's unique per-trade id (tag 1506)
 			fill.OrderProfile = ProfileFrom(report.LastPx.Mantissa, report.LastQty, report.Side);
-			if (OnFill)
-				OnFill(fill);
+			if (Fill)
+				Fill(fill);
 
 			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 			if (status == Execution::OrderStateStatus::Done)
-				QueueDone(clientOrderId);
+				OnOrderDone(clientOrderId);
 			else
-				QueueQuantity(clientOrderId, static_cast<int32_t>(report.LeavesQty));
+				OnOrderQuantity(clientOrderId, static_cast<int32_t>(report.LeavesQty));
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportCancel>)
 		{
 			// Cancelled and done; whatever filled before the cancel stays filled.
 			status = Execution::OrderStateStatus::Done;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
-			QueueDone(clientOrderId);
+			OnOrderDone(clientOrderId);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportReject>)
 		{
 			status = Execution::OrderStateStatus::Done;
-			QueueDone(clientOrderId);
+			OnOrderDone(clientOrderId);
 			OnOrderRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
 				Execution::OrderRejectedSource::Exchange, orderProfile, {}, report.Text.ToString());
 		}
@@ -278,7 +278,7 @@ public:
 		{
 			if constexpr (std::is_same_v<Report, ExecutionReportModify>)
 				quantityFilled = SignedQuantity(report.CumQty, report.Side);
-			QueueLive(clientOrderId, report.OrderID);
+			OnOrderLive(clientOrderId, report.OrderID);
 		}
 
 		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
@@ -345,31 +345,31 @@ private:
 	// ---- queue tracking (each call guards its optional callback, so the sites do not) ----
 
 	// The order, or its new resting price, went to the wire: pre-arm the tracker at that price.
-	void QueueSent(uint64_t clientOrderId, const Execution::OrderProfile& orderProfile)
+	void OnOrderSent(uint64_t clientOrderId, const Execution::OrderProfile& orderProfile)
 	{
-		if (OnOrderSent)
-			OnOrderSent(clientOrderId, orderProfile.Ticks, std::abs(orderProfile.Quantity), orderProfile.Sign() >= 0);
+		if (OrderSent)
+			OrderSent(clientOrderId, orderProfile.Ticks, std::abs(orderProfile.Quantity), orderProfile.Sign() >= 0);
 	}
 
 	// The exchange named the order: arm the tracker with its exchange order id.
-	void QueueLive(uint64_t clientOrderId, uint64_t exchangeOrderId)
+	void OnOrderLive(uint64_t clientOrderId, uint64_t exchangeOrderId)
 	{
-		if (OnOrderLive)
-			OnOrderLive(clientOrderId, exchangeOrderId);
+		if (OrderLive)
+			OrderLive(clientOrderId, exchangeOrderId);
 	}
 
 	// Our remaining size changed (a partial fill).
-	void QueueQuantity(uint64_t clientOrderId, int32_t remainingQuantity)
+	void OnOrderQuantity(uint64_t clientOrderId, int32_t remainingQuantity)
 	{
-		if (OnOrderQuantity)
-			OnOrderQuantity(clientOrderId, remainingQuantity);
+		if (OrderQuantity)
+			OrderQuantity(clientOrderId, remainingQuantity);
 	}
 
 	// The order is done — filled, cancelled, or rejected: disarm the tracker slot.
-	void QueueDone(uint64_t clientOrderId)
+	void OnOrderDone(uint64_t clientOrderId)
 	{
-		if (OnOrderDone)
-			OnOrderDone(clientOrderId);
+		if (OrderDone)
+			OrderDone(clientOrderId);
 	}
 
 	// Roll the queue tracker back to the still-working price after a replace that did not take
@@ -378,8 +378,8 @@ private:
 	{
 		if (action == Execution::OrderTargetAction::Amend && exchangeOrderId != 0 && working.Quantity != 0)
 		{
-			QueueSent(clientOrderId, working);
-			QueueLive(clientOrderId, exchangeOrderId);
+			OnOrderSent(clientOrderId, working);
+			OnOrderLive(clientOrderId, exchangeOrderId);
 		}
 	}
 
