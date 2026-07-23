@@ -145,18 +145,10 @@ public:
 		const uint64_t clientOrderId = target.OrderHeader.OrderId;
 		const Execution::OrderState acked = LastAcked(clientOrderId);
 
-		// Step 1: A cancel or replace must name an order the shared state knows.
+		// Step 1: The shared wire ingredients. The risk layer already rejected a cancel/replace
+		// naming an unknown order before routing, so anything here is a known order; a cancel's
+		// side is the resting order's, and tag 37 is null until the exchange's id is known.
 		const bool isCreate = action == Execution::OrderTargetAction::Create;
-		if (!isCreate && !(acked.OrderHeader.OrderId == clientOrderId))
-		{
-			Tools::Bitset64 reasons{};
-			reasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::OrderNotFound));
-			OnOrderRejected(target.OrderHeader, action, Execution::OrderRejectedSource::Server,
-				target.OrderProfile, reasons, "Order Not Found");
-			return;
-		}
-
-		// Step 2: The shared wire ingredients (a cancel's side is the resting order's; tag 37 is null until acked).
 		const bool isCancel = action == Execution::OrderTargetAction::Cancel;
 		const SideReq side = (isCancel ? acked.OrderProfile : target.OrderProfile).Sign() >= 0 ? SideReq::Buy : SideReq::Sell;
 		const uint32_t quantity = static_cast<uint32_t>(std::abs(target.OrderProfile.Quantity));
@@ -168,7 +160,7 @@ public:
 		if (!isCancel)
 			QueueSent(clientOrderId, target.OrderProfile);
 
-		// Step 3: Build and send this action's wire message.
+		// Step 2: Build and send this action's wire message.
 		bool sent = false;
 		if (isCreate)
 			sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa, clientOrderId, _senderId, 0, requestId, _location, isManual));
@@ -177,7 +169,7 @@ public:
 		else
 			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId, quantity, priceMantissa, clientOrderId, _senderId, requestId, _location, isManual));
 
-		// Step 4: A failed send means the session is down and the exchange never saw the message.
+		// Step 3: A failed send means the session is down and the exchange never saw the message.
 		if (!sent)
 		{
 			// Settle the queue tracker — disarm a create, roll a replace back — then reject.
@@ -281,7 +273,8 @@ public:
 		}
 		else   // ExecutionReportNew / ExecutionReportModify: now working at the echoed price/size.
 		{
-			quantityFilled = SignedQuantity(report.CumQty, report.Side);
+			if constexpr (std::is_same_v<Report, ExecutionReportModify>)
+				quantityFilled = SignedQuantity(report.CumQty, report.Side);
 			QueueLive(clientOrderId, report.OrderID);
 		}
 
