@@ -210,15 +210,26 @@ public:
 			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId,
 				quantity, priceMantissa, clientOrderId, _senderId, requestId, _location, isManual));
 
-		// Step 4: A failed send means the session is down and the exchange never saw the
-		// message: fail an unsent create outright; a cancel/replace leaves the order working.
+		// Step 4: A failed send means the session is down and the exchange never saw the message.
 		if (!sent)
 		{
 			if (isCreate)
-				FailUnsent(target);
+			{
+				// A create that never reached the wire: disarm the tracker and reject the exact
+				// target so the strategy can decide again.
+				QueueDone(clientOrderId);
+				OnOrderRejected(target.OrderHeader, Execution::OrderTargetAction::Create,
+					Execution::OrderRejectedSource::Server, target.OrderProfile, {},
+					"session down: order never reached the exchange");
+			}
 			else
-				RejectModify(clientOrderId, action, "session down: request not sent",
-					target.OrderHeader.Seq, target.OrderProfile);
+			{
+				// A cancel/replace that never reached the wire: the order stays working; a replace
+				// rolls the queue tracker back to the still-working price.
+				RearmQueue(clientOrderId, action, acked.OrderProfile, acked.ExchangeOrderId);
+				OnOrderRejected(MakeHeader(clientOrderId, target.OrderHeader.Seq), action,
+					Execution::OrderRejectedSource::Exchange, target.OrderProfile, {}, "session down: request not sent");
+			}
 		}
 	}
 
@@ -350,8 +361,12 @@ public:
 		const int32_t seq = !request.IsEmpty() ? request.Seq : acked.OrderHeader.Seq;
 		constexpr Execution::OrderTargetAction action = std::is_same_v<Report, OrderCancelReject>
 			? Execution::OrderTargetAction::Cancel : Execution::OrderTargetAction::Amend;
-		RejectModify(clientOrderId, action, report.Text.ToString(), seq,
-			!request.IsEmpty() ? request.OrderProfile : acked.OrderProfile);
+		const Execution::OrderProfile refused = !request.IsEmpty() ? request.OrderProfile : acked.OrderProfile;
+
+		// The order stays working exactly as acked; a rejected replace rolls the queue tracker
+		// back from the price it optimistically moved to when the replace was sent.
+		RearmQueue(clientOrderId, action, acked.OrderProfile, acked.ExchangeOrderId);
+		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refused, {}, report.Text.ToString());
 	}
 
 private:
@@ -431,32 +446,18 @@ private:
 			OnOrderDone(clientOrderId);
 	}
 
-	// A refused cancel or replace (from the exchange or a dead session): the order stays
-	// working as it was. On a refused replace, re-arm the queue tracking at the still-acked
-	// price before publishing the rejection.
-	void RejectModify(uint64_t clientOrderId, Execution::OrderTargetAction action,
-	                         const std::string& text, int32_t seq, const Execution::OrderProfile& refusedProfile)
+	// A replace that did not take — rejected by the exchange, or never sent — leaves the order
+	// resting at its old price; but sending the replace already re-pointed the queue tracker to
+	// the new price, so roll it back to the still-working one. A no-op for a cancel (which never
+	// re-points the tracker) or an order with no live exchange id.
+	void RearmQueue(uint64_t clientOrderId, Execution::OrderTargetAction action,
+	                const Execution::OrderProfile& working, uint64_t exchangeOrderId)
 	{
-		const Execution::OrderState acked = LastAcked(clientOrderId);
-		const Execution::OrderProfile working = acked.OrderProfile;
-		if (action == Execution::OrderTargetAction::Amend && acked.ExchangeOrderId != 0 && working.Quantity != 0)
+		if (action == Execution::OrderTargetAction::Amend && exchangeOrderId != 0 && working.Quantity != 0)
 		{
 			QueueSent(clientOrderId, working);
-			QueueLive(clientOrderId, acked.ExchangeOrderId);
+			QueueLive(clientOrderId, exchangeOrderId);
 		}
-		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refusedProfile, {}, text);
-	}
-
-	// An order the exchange never saw (its send died with the connection): disarm the queue
-	// tracking and reject the exact target so the strategy can decide again. The sole caller —
-	// a create that failed to send — hands over the very target it tried, so nothing is looked up.
-	void FailUnsent(const Execution::OrderTarget& target)
-	{
-		const uint64_t clientOrderId = target.OrderHeader.OrderId;
-		QueueDone(clientOrderId);
-		OnOrderRejected(target.OrderHeader, Execution::OrderTargetAction::Create,
-			Execution::OrderRejectedSource::Server, target.OrderProfile, {},
-			"session down: order never reached the exchange");
 	}
 
 	// ---- helpers ----
