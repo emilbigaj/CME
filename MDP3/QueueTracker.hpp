@@ -137,13 +137,11 @@ public:
 	}
 
 	// One order-level event from the feed (piggybacked on a book message or standalone).
-	void OnOrderEvent(int32_t securityId, bool isBid, int32_t ticks, uint64_t orderId,
-	                  uint64_t priority, int32_t quantity, OrderUpdateAction action)
+	void OnOrderEvent(int32_t securityId, bool isBid, int32_t ticks, uint64_t orderId, uint64_t priority, int32_t quantity, OrderUpdateAction action)
 	{
 		for (OwnOrder& order : _orders)
 		{
-			if (order.State == SlotState::Free || order.SecurityID != securityId
-			 || order.Ticks != ticks || (order.IsBid != 0) != isBid)
+			if (order.State == SlotState::Free || order.SecurityID != securityId || order.Ticks != ticks || (order.IsBid != 0) != isBid)
 				continue;
 			order.Touched = true;
 
@@ -199,8 +197,7 @@ public:
 	{
 		for (OwnOrder& order : _orders)
 		{
-			if (order.State == SlotState::Free || order.SecurityID != securityId
-			 || order.Ticks != ticks || (order.IsBid != 0) != restingIsBid)
+			if (order.State == SlotState::Free || order.SecurityID != securityId || order.Ticks != ticks || (order.IsBid != 0) != restingIsBid)
 				continue;
 			order.Touched = true;
 			if (order.State == SlotState::Pending)
@@ -325,8 +322,7 @@ private:
 			// Step 3: Estimator: no order detail named us. Inside the window, everything at the
 			// level less ourselves; below it, unknown until the level becomes visible.
 			++EstimatorSeeds;
-			if (order.LogOverflow)
-				++LogOverflows;
+			if (order.LogOverflow) ++LogOverflows;
 			const int32_t level = ReadLevelQuantity(order.InstrumentId, order.IsBid != 0, order.Ticks);
 			const bool visible = IsPriceVisible(order.InstrumentId, order.IsBid != 0, order.Ticks);
 			if (level > 0 && visible)

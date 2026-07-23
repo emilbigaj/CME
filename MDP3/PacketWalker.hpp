@@ -28,8 +28,7 @@ struct MessageView
 	const uint8_t* Body = nullptr;   // first byte past the message header
 
 	// Reinterpret the body as a generated struct. The caller must have checked TemplateId.
-	template <typename T>
-	const T* As() const
+	template <typename T> const T* As() const
 	{
 		return reinterpret_cast<const T*>(Body);
 	}
@@ -45,10 +44,7 @@ class PacketWalker
 public:
 	// Point at a datagram. Valid() is false for anything too short to carry a packet header.
 	explicit PacketWalker(std::span<const uint8_t> datagram)
-		: _at(datagram.data() + sizeof(PacketHeader)),
-		  _end(datagram.data() + datagram.size()),
-		  _header(datagram.size() >= sizeof(PacketHeader)
-			? reinterpret_cast<const PacketHeader*>(datagram.data()) : nullptr)
+		: _at(datagram.data() + sizeof(PacketHeader)), _end(datagram.data() + datagram.size()), _header(datagram.size() >= sizeof(PacketHeader) ? reinterpret_cast<const PacketHeader*>(datagram.data()) : nullptr)
 	{
 	}
 

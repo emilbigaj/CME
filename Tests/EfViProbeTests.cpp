@@ -72,8 +72,7 @@ int main(int argc, char** argv)
 				          << ", software clock " << softwareNanos
 				          << " (adapter leads by " << (softwareNanos - receiver.LastNicTimestampNanos) << " ns)\n";
 			}
-			else if (sequenceNumber != lastSeq + 1)
-				++gaps;
+			else if (sequenceNumber != lastSeq + 1) ++gaps;
 			lastSeq = sequenceNumber;
 			++packets;
 			bytes += static_cast<uint64_t>(n);

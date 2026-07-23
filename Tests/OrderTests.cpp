@@ -45,8 +45,7 @@ int main(int argc, char** argv)
 		// A resting buy a few ticks below the prior-settle anchor: close enough to sit inside CME's
 		// dynamic price band (which is far tighter than the day's static limits), but below the
 		// market so it rests rather than fills.
-		const double anchor = instrument->ReferencePrice > 0.0
-			? instrument->ReferencePrice
+		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 		const double priceDisplay = (std::floor(anchor / tickSize) - 4.0) * tickSize;
 		// The wire carries the Globex price (conventional / DisplayFactor) as a PRICE9 mantissa.
@@ -104,8 +103,7 @@ int main(int argc, char** argv)
 		// Step 6: Send one Limit buy of 1 lot at the resting price. In registered mode the order
 		// alone goes out referencing the id; on-demand pairs it with a definition (id 0). The
 		// caller supplies the desk sender id and location from config.
-		ILink3::NewOrderSingle order = ILink3::NewLimitOrder(
-			securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa,
+		ILink3::NewOrderSingle order = ILink3::NewLimitOrder( securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa,
 			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.Operator,
 			/*partyDetailsListReqId*/ 0, /*orderRequestId*/ 1, /*location*/ config.Parties.Location);
 		gateway.SendOrder(order);

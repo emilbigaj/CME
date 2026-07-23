@@ -18,8 +18,7 @@
 namespace Mdp3
 {
 
-template <typename Receiver>
-class FeedArbitrator
+template <typename Receiver> class FeedArbitrator
 {
 	uint32_t _lastDelivered = 0;   // newest packet sequence handed to the caller
 	bool _pollBFirst = false;      // alternates, so neither side is structurally favored
@@ -86,8 +85,7 @@ private:
 			std::memcpy(&sequenceNumber, buffer.data(), sizeof(sequenceNumber));
 
 			// Step 2: Fresh means newer than anything delivered — or a stream restart.
-			const bool restarted = _lastDelivered > RestartBackstep
-			                    && sequenceNumber < _lastDelivered - RestartBackstep;
+			const bool restarted = _lastDelivered > RestartBackstep && sequenceNumber < _lastDelivered - RestartBackstep;
 			if (_lastDelivered != 0 && sequenceNumber <= _lastDelivered && !restarted)
 			{
 				++Duplicates;

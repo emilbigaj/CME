@@ -28,9 +28,7 @@ namespace ILink3
 // Which CME environment a settings file targets; the names match the sheet's own wording.
 enum class Environment : uint8_t
 {
-	Cert = 0,
-	NewRelease = 1,
-	Production = 2,
+	Cert = 0, NewRelease = 1, Production = 2,
 };
 
 // Holds the account secret. The trick here: it reads and writes to a settings file at full

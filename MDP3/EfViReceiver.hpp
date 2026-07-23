@@ -114,21 +114,17 @@ public:
 		_buffers = static_cast<uint8_t*>(std::aligned_alloc(4096, static_cast<size_t>(BufferCount) * BufferBytes));
 		if (_buffers == nullptr)
 			throw std::runtime_error("EfViReceiver: buffer allocation failed");
-		rc = ef_memreg_alloc(&_memoryRegion, _driver, &_protectionDomain, _driver,
-			_buffers, static_cast<size_t>(BufferCount) * BufferBytes);
+		rc = ef_memreg_alloc(&_memoryRegion, _driver, &_protectionDomain, _driver, _buffers, static_cast<size_t>(BufferCount) * BufferBytes);
 		if (rc != 0)
 			throw std::runtime_error("EfViReceiver: ef_memreg_alloc failed: " + std::string(std::strerror(-rc)));
 		for (int index = 0; index < BufferCount; ++index)
-			ef_vi_receive_init(&_virtualInterface,
-				ef_memreg_dma_addr(&_memoryRegion, static_cast<size_t>(index) * BufferBytes),
-				static_cast<ef_request_id>(index));
+			ef_vi_receive_init(&_virtualInterface, ef_memreg_dma_addr(&_memoryRegion, static_cast<size_t>(index) * BufferBytes), static_cast<ef_request_id>(index));
 		ef_vi_receive_push(&_virtualInterface);
 
 		// Step 4: Steer the group's datagrams into this receiver instead of the kernel.
 		ef_filter_spec filter;
 		ef_filter_spec_init(&filter, EF_FILTER_FLAG_NONE);
-		rc = ef_filter_spec_set_ip4_local(&filter, IPPROTO_UDP,
-			::inet_addr(groupIp.c_str()), htons(port));
+		rc = ef_filter_spec_set_ip4_local(&filter, IPPROTO_UDP, ::inet_addr(groupIp.c_str()), htons(port));
 		if (rc == 0)
 			rc = ef_vi_filter_add(&_virtualInterface, _driver, &filter, nullptr);
 		if (rc != 0)
@@ -150,8 +146,7 @@ public:
 		--_pendingCount;
 		uint8_t* start = _buffers + static_cast<size_t>(packet.BufferId) * BufferBytes;
 		ssize_t payloadBytes = -1;
-		if (packet.Discard)
-			++Discards;
+		if (packet.Discard) ++Discards;
 		else
 		{
 			payloadBytes = CopyPayload(start + _prefixLength, buffer);
@@ -255,9 +250,7 @@ private:
 	// Hand a consumed buffer back to the adapter's receive ring.
 	void Repost(uint32_t bufferId)
 	{
-		ef_vi_receive_init(&_virtualInterface,
-			ef_memreg_dma_addr(&_memoryRegion, static_cast<size_t>(bufferId) * BufferBytes),
-			static_cast<ef_request_id>(bufferId));
+		ef_vi_receive_init(&_virtualInterface, ef_memreg_dma_addr(&_memoryRegion, static_cast<size_t>(bufferId) * BufferBytes), static_cast<ef_request_id>(bufferId));
 		ef_vi_receive_push(&_virtualInterface);
 	}
 

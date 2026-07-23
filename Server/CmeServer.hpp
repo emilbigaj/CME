@@ -51,8 +51,7 @@
 namespace Server
 {
 
-template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver>
-class BasicCmeServer
+template <typename Connection, typename MdReceiver = Mdp3::UdpReceiver> class BasicCmeServer
 {
 	// The gateway and router stamped for this server's transport.
 	using GatewayType = ILink3::BasicMarketSegmentGateway<Connection>;
@@ -121,12 +120,8 @@ public:
 	// Raised with any exception a service thread catches; the owner wires it to the alerts.
 	std::function<void(const std::exception&)> Exception;
 
-	BasicCmeServer(const CmeServerConfig& config, const MarketSegments& marketSegments,
-	          const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef,
-	          const Mdp3::ChannelConfig& channels)
-		: _config(config), _marketSegments(marketSegments), _ilink3Config(ilink3Config),
-		  _secdef(secdef), _channels(channels),
-		  _server(MakeServerHeader(config, marketSegments, secdef))
+	BasicCmeServer(const CmeServerConfig& config, const MarketSegments& marketSegments, const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef, const Mdp3::ChannelConfig& channels)
+		: _config(config), _marketSegments(marketSegments), _ilink3Config(ilink3Config), _secdef(secdef), _channels(channels), _server(MakeServerHeader(config, marketSegments, secdef))
 	{
 		// Step 1: Commit the whole instrument universe to the catalog.
 		CommitCatalog();
@@ -336,8 +331,7 @@ public:
 private:
 	// The server's shared-memory identity: its directory-path name, which core groups exist
 	// (bit 0 is the admin channel; each segment adds its own), and room for every instrument.
-	static Provider::ServerHeader MakeServerHeader(const CmeServerConfig& config, const MarketSegments& marketSegments,
-	                                               const SecDef::SecDefFile& secdef)
+	static Provider::ServerHeader MakeServerHeader(const CmeServerConfig& config, const MarketSegments& marketSegments, const SecDef::SecDefFile& secdef)
 	{
 		Provider::ServerHeader header = Provider::Server::DefaultServerHeader;
 		header.ServerName = Tools::String128(Provider::ServerContext::GetDirectoryPath(config.ServerName).string());
@@ -438,9 +432,7 @@ private:
 
 		// Step 3: The order router, its events flowing back into the server.
 		const double tickSize = loaded.Header.AsInstrumentHeader().TickSize;
-		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID,
-			segment->Gateway.get(), tickSize, loaded.DisplayFactor,
-			_ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
+		auto router = std::make_unique<RouterType>(allocate.InstrumentId, loaded.SecurityID, segment->Gateway.get(), tickSize, loaded.DisplayFactor, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location);
 		router->OrderState = [this](const Execution::OrderState& state)
 		{
 			Execution::OrderState copy = state;
@@ -526,10 +518,8 @@ private:
 				// Step 1: Adopt any subscriptions the admin thread handed over.
 				while (segment.SubscriptionsRead != segment.SubscriptionsWritten.load(std::memory_order_acquire))
 				{
-					const typename Segment::Subscription& subscription =
-						segment.Subscriptions[segment.SubscriptionsRead % Segment::SubscriptionRingLength];
-					segment.Books.Subscribe(subscription.SecurityID, subscription.InstrumentId,
-						subscription.TickSize, subscription.DisplayFactor);
+					const typename Segment::Subscription& subscription = segment.Subscriptions[segment.SubscriptionsRead % Segment::SubscriptionRingLength];
+					segment.Books.Subscribe(subscription.SecurityID, subscription.InstrumentId, subscription.TickSize, subscription.DisplayFactor);
 					++segment.SubscriptionsRead;
 				}
 				while (segment.QueueRead != segment.QueueWritten.load(std::memory_order_acquire))
@@ -594,8 +584,7 @@ private:
 		segment.Gateway->SetPartyDetailsListId(_partyDetailsListId);
 		segment.Gateway->SetReceiveTimeout(1);
 		const int64_t drainDeadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + 3'000'000'000LL;
-		while (segment.Gateway->RecoveryOutstanding()
-		    && Tools::Timestamp::UtcNow().NanosSinceEpoch < drainDeadline)
+		while (segment.Gateway->RecoveryOutstanding() && Tools::Timestamp::UtcNow().NanosSinceEpoch < drainDeadline)
 			segment.Gateway->Poll();
 
 		// Step 3: Whatever is still unacknowledged was lost with the old connection.
@@ -617,9 +606,7 @@ private:
 			 || state.ExchangeOrderId != 0 || state.OrderHeader.OrderId == uint64_t{0})
 				continue;
 			const int32_t instrumentId = state.OrderHeader.OrderId.InstrumentId();
-			if (static_cast<size_t>(instrumentId) >= _routers.size()
-			 || _routers[static_cast<size_t>(instrumentId)] == nullptr
-			 || _routers[static_cast<size_t>(instrumentId)]->GatewayUsed() != segment.Gateway.get())
+			if (static_cast<size_t>(instrumentId) >= _routers.size() || _routers[static_cast<size_t>(instrumentId)] == nullptr || _routers[static_cast<size_t>(instrumentId)]->GatewayUsed() != segment.Gateway.get())
 				continue;
 			Execution::OrderRejected rejected{};
 			rejected.OrderHeader = state.OrderHeader;
@@ -650,8 +637,7 @@ private:
 	}
 
 	// Run one service-loop pass, reporting anything thrown to the alert wiring.
-	template <typename Action>
-	void Guarded(const Action& action)
+	template <typename Action> void Guarded(const Action& action)
 	{
 		try
 		{
@@ -673,8 +659,7 @@ private:
 		if (RouterType::TryGetClientOrderId(message, clientOrderId))
 		{
 			const int32_t instrumentId = Execution::OrderIdAllocator::GetInstrumentId(clientOrderId);
-			RouterType* router = static_cast<size_t>(instrumentId) < _routers.size()
-				? _routers[static_cast<size_t>(instrumentId)].get() : nullptr;
+			RouterType* router = static_cast<size_t>(instrumentId) < _routers.size() ? _routers[static_cast<size_t>(instrumentId)].get() : nullptr;
 			if (router != nullptr)
 			{
 				router->OnExecutionReport(message);

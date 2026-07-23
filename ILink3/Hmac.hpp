@@ -80,11 +80,7 @@ public:
 		unsigned int digestLength = 0;
 
 		// Step 1: Hand key and data to the crypto library, which fills `digest`.
-		const unsigned char* result = HMAC(
-			EVP_sha256(),
-			key.data(), static_cast<int>(key.size()),
-			reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-			digest.data(), &digestLength);
+		const unsigned char* result = HMAC( EVP_sha256(), key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(data.data()), data.size(), digest.data(), &digestLength);
 
 		// Step 2: Guard against a failed call or an unexpected digest size.
 		if (result == nullptr || digestLength != SignatureLength)
@@ -126,8 +122,7 @@ public:
 	}
 
 	// Assemble the nine-line string signed for the Establish logon message.
-	static std::string BuildEstablishCanonicalMessage(uint64_t requestTimestamp, uint64_t uuid, const std::string& session, const std::string& firm,
-	                                                  const TradingSystemConfig& tradingSystem, uint32_t nextSeqNo, uint16_t keepAliveInterval)
+	static std::string BuildEstablishCanonicalMessage(uint64_t requestTimestamp, uint64_t uuid, const std::string& session, const std::string& firm, const TradingSystemConfig& tradingSystem, uint32_t nextSeqNo, uint16_t keepAliveInterval)
 	{
 		// Step 1: Start from the four values Negotiate signs, in the same order.
 		std::string out = BuildNegotiateCanonicalMessage(requestTimestamp, uuid, session, firm);

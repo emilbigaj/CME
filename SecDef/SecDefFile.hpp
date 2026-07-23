@@ -197,14 +197,12 @@ private:
 
 		// Step 4: Fall back to the contract month for the expiry if no expiration event was given.
 		if (p.Expiry.NanosSinceEpoch == 0 && maturity.size() >= 6)
-			p.Expiry = Tools::Timestamp(static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(0, 4))),
-			                            static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(4, 2))), 1);
+			p.Expiry = Tools::Timestamp(static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(0, 4))), static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(4, 2))), 1);
 		return p;
 	}
 
 	// Copy one field into the parse state, keyed by its FIX tag.
-	static void ApplyField(Parsed& p, int32_t tag, std::string_view value, std::string& securityType,
-	                       std::string& subType, std::string& maturity, int32_t& currentEventType)
+	static void ApplyField(Parsed& p, int32_t tag, std::string_view value, std::string& securityType, std::string& subType, std::string& maturity, int32_t& currentEventType)
 	{
 		switch (tag)
 		{
@@ -310,10 +308,8 @@ private:
 	{
 		const int32_t securityId = loaded.SecurityID;
 		const size_t index = _instruments.size();
-		if (loaded.Header.Base.InstrumentType == Data::InstrumentType::Future)
-			++_futureCount;
-		else
-			++_spreadCount;
+		if (loaded.Header.Base.InstrumentType == Data::InstrumentType::Future) ++_futureCount;
+		else ++_spreadCount;
 		_instruments.push_back(std::move(loaded));
 		_bySecurityId.emplace(securityId, index);
 		if (!symbol.empty())

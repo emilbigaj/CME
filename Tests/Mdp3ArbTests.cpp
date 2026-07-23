@@ -69,8 +69,7 @@ int main(int argc, char** argv)
 			const uint32_t sequenceNumber = walker.Header().MsgSeqNum;
 			if (packets == 0)
 				firstSeq = sequenceNumber;
-			else if (sequenceNumber != lastSeq + 1)
-				++gaps;
+			else if (sequenceNumber != lastSeq + 1) ++gaps;
 			lastSeq = sequenceNumber;
 			++packets;
 		}

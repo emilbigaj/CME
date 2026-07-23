@@ -123,8 +123,7 @@ public:
 			weekStart -= std::chrono::days{7};
 
 		// Step 3: Return it on the system clock, immune to local-time ambiguity.
-		return std::chrono::duration_cast<std::chrono::seconds>(
-			chicago->to_sys(weekStart).time_since_epoch()).count();
+		return std::chrono::duration_cast<std::chrono::seconds>( chicago->to_sys(weekStart).time_since_epoch()).count();
 	}
 
 	// Unmap and close on destruction.

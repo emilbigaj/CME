@@ -45,8 +45,7 @@ enum class SessionState : uint8_t
 	Established = 2,     // logged in; the sequenced session is open
 };
 
-template <typename Connection>
-class BasicMarketSegmentGateway
+template <typename Connection> class BasicMarketSegmentGateway
 {
 	// ---- fixed configuration (set once at construction) ----
 	ILink3Config _config;
@@ -103,8 +102,7 @@ public:
 	// A session directory makes the session persistent: the week's id and sequence counters
 	// live in a file there, so a restart resumes the same session and recovers what it missed.
 	// Without one (the default) every logon starts a fresh session.
-	BasicMarketSegmentGateway(const ILink3Config& config, int32_t marketSegmentId, CmeLogger* logger,
-	                          bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
+	BasicMarketSegmentGateway(const ILink3Config& config, int32_t marketSegmentId, CmeLogger* logger, bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
 		: _config(config), _useSecondary(useSecondary), _logger(logger)
 	{
 		// Step 1: Resolve the market segment; without it there is nothing to connect to.
@@ -275,8 +273,7 @@ public:
 
 		// Step 2: Send the definition under a freshly minted id, as a sequenced business message.
 		const uint64_t registrationId = MakeUuid();
-		const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, registrationId, _outboundSeqNo,
-			static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
+		const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, registrationId, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
 		++_outboundSeqNo;
 		PersistSequences();
 		SendFramed(length);
@@ -340,8 +337,7 @@ public:
 			return 0;
 
 		// Step 2: Send the request with the id exactly as given.
-		SendFramed(EncodePartyDetailsDefinitionRequest(_config.Parties, reqId, _outboundSeqNo,
-			static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer));
+		SendFramed(EncodePartyDetailsDefinitionRequest(_config.Parties, reqId, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer));
 		++_outboundSeqNo;
 
 		// Step 3: Print whatever comes back, keyed by the id we sent.
@@ -363,8 +359,7 @@ public:
 	// which CME applies to what follows. The caller fills only the order details; the gateway
 	// stamps the party id, sequence number, and send time. Returns false if the session is not
 	// open (or the send found the connection dead).
-	template <typename Message>
-	bool SendOrder(Message message)
+	template <typename Message> bool SendOrder(Message message)
 	{
 		// Step 1: Only send on an open session.
 		if (_state != SessionState::Established)
@@ -374,8 +369,7 @@ public:
 		// message, sent immediately before it.
 		if (_partyDetailsListId == 0)
 		{
-			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0,
-				_outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
+			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
 			++_outboundSeqNo;
 			PersistSequences();
 			SendFramed(partyLength);
@@ -743,8 +737,7 @@ private:
 	void LogRecv(int64_t stamp, const FramedMessage& message)
 	{
 		if (_logger != nullptr)
-			_logger->Log(Direction::Recv, stamp, 0,
-				std::span<const uint8_t>(_recvBuffer.data() + _consumed, message.TotalLength));
+			_logger->Log(Direction::Recv, stamp, 0, std::span<const uint8_t>(_recvBuffer.data() + _consumed, message.TotalLength));
 	}
 
 	// Blocking wait for the next single message during logon (a few timeouts, then give up).

@@ -42,8 +42,7 @@ int main(int argc, char** argv)
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
 		const double tickSize = instrument->Header.AsInstrumentHeader().TickSize;
-		const double anchor = instrument->ReferencePrice > 0.0
-			? instrument->ReferencePrice
+		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 		// The server thinks in ticks: a resting buy four ticks below the settle anchor.
 		const int32_t ticks = static_cast<int32_t>(std::floor(anchor / tickSize)) - 4;
@@ -59,8 +58,7 @@ int main(int argc, char** argv)
 		// Step 3: Build the router for this instrument and print whatever it publishes.
 		// Capacity covers the full global-index space the packed id can carry (the test id below
 		// is a timestamp, so its index bits are arbitrary).
-		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize,
-			instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location);
+		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location);
 		// Stand in for the server's shared order state: capture what the router publishes and
 		// hand it back, so the router can read the order's existence and exchange id (there is
 		// no real server behind this standalone test).

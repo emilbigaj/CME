@@ -81,8 +81,7 @@ int main(int argc, char** argv)
 			book.TrySet(span);
 			const Data::Level bid = book.BestBid();
 			const Data::Level ask = book.BestAsk();
-			if (bid.Ticks != lastBid.Ticks || bid.Quantity != lastBid.Quantity
-			 || ask.Ticks != lastAsk.Ticks || ask.Quantity != lastAsk.Quantity)
+			if (bid.Ticks != lastBid.Ticks || bid.Quantity != lastBid.Quantity || ask.Ticks != lastAsk.Ticks || ask.Quantity != lastAsk.Quantity)
 			{
 				std::cout << "book  " << bid.Quantity << " x " << bid.Ticks * tickSize
 				          << "  |  " << ask.Ticks * tickSize << " x " << ask.Quantity << "\n";

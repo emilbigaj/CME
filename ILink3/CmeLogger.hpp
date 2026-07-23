@@ -44,8 +44,7 @@ namespace ILink3
 // Which way a logged message was travelling.
 enum class Direction : uint8_t
 {
-	Send = 0,
-	Recv = 1,
+	Send = 0, Recv = 1,
 };
 
 // The logger for one connection. The session thread calls Log() (the fast side); the drain

@@ -72,8 +72,7 @@ int main(int argc, char** argv)
 			// Step 4: Sequence bookkeeping (the snapshot feed restarts per cycle; count only
 			// backward-free forward gaps).
 			const uint32_t seqNum = walker.Header().MsgSeqNum;
-			if (packets > 0 && seqNum > nextSeqNum)
-				++gaps;
+			if (packets > 0 && seqNum > nextSeqNum) ++gaps;
 			nextSeqNum = seqNum + 1;
 			++packets;
 

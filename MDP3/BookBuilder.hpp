@@ -411,8 +411,7 @@ private:
 		}
 
 		// Step 4: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing).
-		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp,
-		         bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
+		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp, bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
 
 		// Step 5: Drop any half-gathered stale event, and sync at the snapshot's anchor.
 		Pending& pending = _pending[static_cast<size_t>(slot)];
@@ -428,18 +427,12 @@ private:
 	// directly after them — and hand it to the owner. Every publish site funnels through here.
 	// `allowEmpty` publishes a zero-level tick (a dirty slot that still closes an event); the
 	// snapshot and reset paths pass false, so an all-removed book publishes nothing.
-	void EmitTick(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp,
-	              Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount,
-	              const Data::Level* asks, int32_t asksCount, bool allowEmpty)
+	void EmitTick(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount, const Data::Level* asks, int32_t asksCount, bool allowEmpty)
 	{
 		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
 		tick.TickHeader = Data::TickHeader
 		{
-			.TickType = Data::TickType::MarketByPriceUpdate,
-			.InstrumentId = instrumentId,
-			.ExchangeTimestamp = exchangeTimestamp,
-			.SendingTimestamp = sendingTimestamp,
-			.NicTimestamp = nicTimestamp,
+			.TickType = Data::TickType::MarketByPriceUpdate, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp,
 		};
 		tick.BidsCount = bidsCount;
 		tick.AsksCount = asksCount;
@@ -463,8 +456,7 @@ private:
 		const int32_t asksCount = ReadSide(instrument.InstrumentId, false, askRemovals, MaxTickLevels);
 		for (int32_t i = 0; i < asksCount; ++i)
 			askRemovals[i].Quantity = 0;
-		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp,
-		         current, bidsCount, askRemovals, asksCount, /*allowEmpty*/ false);
+		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp, current, bidsCount, askRemovals, asksCount, /*allowEmpty*/ false);
 		instrument.LastRptSeq = 0;
 	}
 
@@ -478,8 +470,7 @@ private:
 
 			// Step 1: Assemble and publish the update tick — even an all-zero-level one, since a
 			// dirty slot with no levels still closes the event for the owner.
-			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)),
-			         sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
+			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
 			         /*allowEmpty*/ true);
 
 			// Step 2: Reset the slot for the next event.
@@ -510,8 +501,7 @@ private:
 			// Step 2: Hand it over in the order path's tick scale.
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(level.MDEntryPx.Mantissa));
-			Queue.OnOrderEvent(level.SecurityID, isBid, ticks, orderEntry.OrderID,
-				orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, orderEntry.OrderUpdateAction);
+			Queue.OnOrderEvent(level.SecurityID, isBid, ticks, orderEntry.OrderID, orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, orderEntry.OrderUpdateAction);
 		}
 	}
 
@@ -542,14 +532,12 @@ private:
 				case MDUpdateAction::Delete: action = OrderUpdateAction::Delete; break;
 				default: continue;
 			}
-			Queue.OnOrderEvent(entry.SecurityID, isBid, ticks, entry.OrderID,
-				entry.MDOrderPriority, entry.MDDisplayQty, action);
+			Queue.OnOrderEvent(entry.SecurityID, isBid, ticks, entry.OrderID, entry.MDOrderPriority, entry.MDDisplayQty, action);
 		}
 	}
 
 	// Publish one trade as the server's trade tick.
-	void PublishTrade(const MDIncrementalRefreshTradeSummary_NoMDEntries& entry, uint64_t transactTime,
-	                  Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
+	void PublishTrade(const MDIncrementalRefreshTradeSummary_NoMDEntries& entry, uint64_t transactTime, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		const int32_t slot = Find(entry.SecurityID);
 		if (slot < 0)
@@ -559,11 +547,7 @@ private:
 		Data::Trade trade{};
 		trade.TickHeader = Data::TickHeader
 		{
-			.TickType = Data::TickType::Trade,
-			.InstrumentId = instrument.InstrumentId,
-			.ExchangeTimestamp = Tools::Timestamp(static_cast<int64_t>(transactTime)),
-			.SendingTimestamp = sendingTimestamp,
-			.NicTimestamp = nicTimestamp,
+			.TickType = Data::TickType::Trade, .InstrumentId = instrument.InstrumentId, .ExchangeTimestamp = Tools::Timestamp(static_cast<int64_t>(transactTime)), .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp,
 		};
 		trade.Level.Ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 		trade.Level.Quantity = entry.MDEntrySize;
@@ -575,8 +559,7 @@ private:
 		// A buy aggressor consumes resting offers; a sell consumes resting bids. Feed the queue
 		// tracker the resting side (no queue movement when the aggressor is unknown).
 		if (Queue.HasOrders() && entry.AggressorSide != AggressorSide::NoAggressor)
-			Queue.OnTradeEntry(entry.SecurityID, entry.AggressorSide == AggressorSide::Sell,
-				trade.Level.Ticks, entry.MDEntrySize);
+			Queue.OnTradeEntry(entry.SecurityID, entry.AggressorSide == AggressorSide::Sell, trade.Level.Ticks, entry.MDEntrySize);
 	}
 };
 

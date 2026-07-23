@@ -36,8 +36,7 @@ inline constexpr size_t MessagePrefixLength = FramingHeaderLength + sizeof(Messa
 
 // Write framing header + message header + body + a run of trailing zero bytes into `dst`.
 // Returns the total number of bytes written.
-inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t blockLength,
-                           const void* body, size_t bodyLength, size_t trailingZeros)
+inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t blockLength, const void* body, size_t bodyLength, size_t trailingZeros)
 {
 	// Step 1: Work out the full size and make sure it fits in the caller's buffer.
 	const size_t total = MessagePrefixLength + bodyLength + trailingZeros;
@@ -115,8 +114,7 @@ inline size_t EncodeEstablish(const ILink3Config& config, uint64_t uuid, uint64_
 	const std::string firm = config.GFID.ToString();
 
 	// Step 2: Build the (longer) signing string and sign it with the account secret.
-	const std::string canonical = Hmac::BuildEstablishCanonicalMessage(
-		requestTimestamp, uuid, session, firm, config.TradingSystem, nextSeqNo, config.KeepAliveIntervalMs);
+	const std::string canonical = Hmac::BuildEstablishCanonicalMessage( requestTimestamp, uuid, session, firm, config.TradingSystem, nextSeqNo, config.KeepAliveIntervalMs);
 	const std::array<uint8_t, 32> signature = Hmac::Sign(config.SecretKey.Value, canonical);
 
 	// Step 3: Fill the message body, including the trading-system identity and session fields.
@@ -151,8 +149,7 @@ inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId
 // Set every shared optional order field to its "not present" sentinel — the block a new order
 // and a replace both need, so a zero mistaken for a real price or quantity can only ever go
 // wrong in one place. Both message types carry these ten fields with these types.
-template <typename Order>
-void SetUnusedOptionalFields(Order& order)
+template <typename Order> void SetUnusedOptionalFields(Order& order)
 {
 	constexpr int64_t PriceNull = INT64_MAX;          // PRICENULL9 not present
 	constexpr uint32_t QuantityNull = UINT32_MAX;     // optional quantity not present
@@ -174,10 +171,7 @@ void SetUnusedOptionalFields(Order& order)
 // "not present" sentinels (a zero would be read as a real price or quantity — a classic source
 // of rejects). Price is in units of ten-to-the minus-nine. The gateway fills SeqNum and
 // SendingTimeEpoch when it sends, so they are left zero here.
-inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa,
-                                    uint64_t clientOrderId, const std::string& senderId,
-                                    uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location,
-                                    bool manual = false)
+inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The order the strategy actually wants.
 	NewOrderSingle order{};
@@ -203,10 +197,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 // Build an OrderCancelRequest to pull a working order. It references the order by the exchange's
 // own id (returned on the acceptance report), so it needs no party details of its own. The
 // gateway fills SeqNum and SendingTimeEpoch when it sends.
-inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
-                                    uint64_t clientOrderId, const std::string& senderId,
-                                    uint64_t orderRequestId, const std::string& location,
-                                    bool manual = false)
+inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	OrderCancelRequest cancel{};
 	cancel.OrderID = exchangeOrderId;
@@ -225,10 +216,7 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 // Build an OrderCancelReplaceRequest to move a working order to a new price and/or size. It
 // references the order by the exchange's own id, with every optional field set to its "not
 // present" value. The gateway fills SeqNum and SendingTimeEpoch when it sends.
-inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId,
-                                            uint32_t quantity, int64_t priceMantissa,
-                                            uint64_t clientOrderId, const std::string& senderId,
-                                            uint64_t orderRequestId, const std::string& location, bool manual = false)
+inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The new price and size, referencing the working order.
 	OrderCancelReplaceRequest replace{};
@@ -255,8 +243,7 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 // account, operator, and clearing firm on a give-up) under `partyDetailsListReqId`, which
 // every order then references. The caller supplies the sequence number and send time. Returns
 // bytes written.
-inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& parties, uint64_t partyDetailsListReqId,
-                                                  uint32_t seqNo, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
+inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& parties, uint64_t partyDetailsListReqId, uint32_t seqNo, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
 {
 	// Step 1: Fill the root block. Optional fields we are not using get their null values.
 	constexpr uint64_t UInt64Null = UINT64_MAX;
@@ -360,8 +347,7 @@ struct FramedMessage
 
 	// Reinterpret the body as a given generated struct. The caller must have checked the
 	// template id first, so it is casting to the right type.
-	template <typename T>
-	const T* As() const
+	template <typename T> const T* As() const
 	{
 		return reinterpret_cast<const T*>(Body);
 	}

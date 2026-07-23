@@ -89,8 +89,7 @@ int main(int argc, char** argv)
 				// Frame from the unread part of the buffer; a whole message may already be there.
 				if (ILink3::TryFrame(std::span<const uint8_t>(recvBuffer).subspan(consumed), message))
 				{
-					logger.Log(ILink3::Direction::Recv, stamp,
-						0, std::span<const uint8_t>(recvBuffer.data() + consumed, message.TotalLength));
+					logger.Log(ILink3::Direction::Recv, stamp, 0, std::span<const uint8_t>(recvBuffer.data() + consumed, message.TotalLength));
 					consumed += message.TotalLength;
 					return true;
 				}

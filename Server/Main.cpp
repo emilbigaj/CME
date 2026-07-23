@@ -30,10 +30,7 @@ static void OnStopSignal(int)
 
 // Bring one server flavor up and run it until asked to stop: the trading server itself, the
 // alert wiring, the venue sessions, and the pinned per-segment threads.
-template <typename ServerType>
-static int Run(const Server::CmeServerConfig& config, const Server::MarketSegments& marketSegments,
-               const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef,
-               const Mdp3::ChannelConfig& channels)
+template <typename ServerType> static int Run(const Server::CmeServerConfig& config, const Server::MarketSegments& marketSegments, const ILink3::ILink3Config& ilink3Config, const SecDef::SecDefFile& secdef, const Mdp3::ChannelConfig& channels)
 {
 	// Step 1: The trading server: the shared-memory hub strategies connect to, the whole
 	// instrument universe in its catalog, and one gateway + market-data channel per segment.
@@ -93,8 +90,7 @@ int main(int argc, char** argv)
 		if (config.StubLoggingServer)
 		{
 			const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath(config.ServerName);
-			loggingStub = std::make_unique<Socket::ServerSocket>(
-				Provider::Context::GetLoggingServerDirectoryPath(serverDirectory).string(), 8);
+			loggingStub = std::make_unique<Socket::ServerSocket>( Provider::Context::GetLoggingServerDirectoryPath(serverDirectory).string(), 8);
 			loggingStub->Listen();
 		}
 
