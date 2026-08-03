@@ -42,7 +42,7 @@ int main(int argc, char** argv)
 		std::cout << "Loaded config:\n" << config.ToString() << "\n\n";
 
 		// Step 3: Look up the chosen market segment and pick its primary or backup address.
-		const ILink3::MarketSegment* segment = config.TryFindMarketSegment(marketSegmentId);
+		const ILink3::MarketSegment* segment = config.TryGetMarketSegment(marketSegmentId);
 		if (segment == nullptr)
 		{
 			std::cerr << "market segment " << marketSegmentId << " not in config\n";
@@ -52,11 +52,9 @@ int main(int argc, char** argv)
 
 		// Step 4: Start the background logger for this connection.
 		ILink3::CmeLoggerManager loggerManager;
-		const std::filesystem::path logDirectory =
-			ILink3::CmeLoggerManager::LogDirectory("/mnt/S", config.Environment, marketSegmentId);
-		ILink3::CmeLogger& logger = loggerManager.NewLogger(logDirectory, marketSegmentId);
+		ILink3::CmeLogger& logger = loggerManager.NewLogger(config.Environment, marketSegmentId);
 		loggerManager.Start();
-		std::cout << "Logging to " << logDirectory.string() << "\n";
+		std::cout << "Logging to " << logger.GetDirectoryPath().string() << "\n";
 
 		// Step 5: Open the connection to that gateway.
 		std::cout << "Connecting to segment " << marketSegmentId << " (" << segment->Description << ") "

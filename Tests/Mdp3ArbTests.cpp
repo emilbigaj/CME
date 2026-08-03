@@ -30,15 +30,15 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: The channel's two incremental feeds.
-		Mdp3::ChannelConfig config = Mdp3::ChannelConfig::Load(argv[1]);
-		const Mdp3::Channel* channel = config.FindChannel(channelId);
+		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
+		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::Connection* feedA = channel->Find("I", 'A');
-		const Mdp3::Connection* feedB = channel->Find("I", 'B');
+		const Mdp3::ConnectionConfig* feedA = channel->Get("I", 'A');
+		const Mdp3::ConnectionConfig* feedB = channel->Get("I", 'B');
 		if (feedA == nullptr || feedB == nullptr)
 		{
 			std::cerr << "channel " << channelId << " lacks a redundant incremental pair.\n";

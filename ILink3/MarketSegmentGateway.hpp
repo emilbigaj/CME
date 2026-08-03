@@ -18,6 +18,7 @@
 #include "SessionStore.hpp"
 #include "TcpConnection.hpp"
 #include "Wire.hpp"
+#include "OrderRequestId.hpp"
 #include "Timestamp.hpp"
 
 #include <algorithm>
@@ -39,7 +40,8 @@ enum class SessionState : uint8_t
 {
 	Disconnected = 0,   // no connection
 	Connected = 1,      // network connected, not yet logged in
-	Established = 2,     // logged in; the sequenced session is open
+	Recovering = 2,     // logged in, still replaying missed messages; NOT yet ready for orders
+	Established = 3,     // logged in and caught up; the sequenced session is open for orders
 };
 
 template <typename Connection>
@@ -63,7 +65,8 @@ class BasicMarketSegmentGateway
 	uint32_t _recoverEnd = 0;           // one past the last missed number the recovery must cover
 	uint32_t _batchEnd = 0;             // one past the outstanding batch's last number; 0 = none out
 	uint32_t _reconnectAttempts = 0;    // alternates the primary/backup address across attempts
-	uint64_t _nextOrderRequestId = 1;   // session-unique order-request ids for every router on this session
+	int64_t _nextReconnectNanos = 0;    // earliest the next attempt may run; CME refuses one while it tears the old session down
+	uint64_t _orderRequestIdGeneration = 1;   // the generation of the next order-request id: monotonic, clock-seeded on logon, unique across every order and router on this session
 
 	// CME serves at most this many messages per retransmit request, one in flight; a bigger gap recovers as consecutive batches.
 	static constexpr uint32_t RetransmitBatchLimit = 2500;
@@ -95,7 +98,7 @@ public:
 		: _config(config), _useSecondary(useSecondary), _logger(logger)
 	{
 		// Step 1: Resolve the market segment; without it there is nothing to connect to.
-		const MarketSegment* segment = config.TryFindMarketSegment(marketSegmentId);
+		const MarketSegment* segment = config.TryGetMarketSegment(marketSegmentId);
 		if (segment == nullptr)
 			throw std::invalid_argument("MarketSegmentGateway: market segment " + std::to_string(marketSegmentId) + " not in config");
 		_segment = *segment;
@@ -109,6 +112,9 @@ public:
 	}
 
 	SessionState State() const { return _state; }
+
+	// The FIXP session is logged in — whether or not it has finished replaying missed messages. Session-layer traffic (keep-alives, retransmit requests, a polite Terminate) is valid here; strategy orders are not (they wait for Established).
+	bool SessionOpen() const { return _state == SessionState::Recovering || _state == SessionState::Established; }
 	int32_t MarketSegmentId() const { return _segment.MarketSegmentID; }
 	uint64_t Uuid() const { return _uuid; }
 
@@ -148,7 +154,7 @@ public:
 				_sessionStore.BeginWeek(_uuid);
 		}
 		_partyDetailsListId = 0;
-		_nextOrderRequestId = MakeUuid();   // clock-seeded: unique across restarts of the same session
+		_orderRequestIdGeneration = MakeUuid();   // clock-seeded: unique across restarts of the same session
 		_replayBelowSeq = 0;
 		_recoverNextFrom = 0;
 		_recoverEnd = 0;
@@ -199,18 +205,20 @@ public:
 		}
 		_establishRejects = 0;
 
-		// Step 4: Session is open; on a resume, anything between our counter and the ack's next-outbound was published while away, so ask for it back batch by batch (the live counter jumps to the ack, replays keep their lower numbers).
-		_state = SessionState::Established;
+		// Step 4: On a resume, anything between our counter and the ack's next-outbound was published while away: enter Recovering — logged in but NOT yet ready for orders — and ask for it back batch by batch; only once the replay drains do we reach Established (the live counter jumps to the ack, replays keep their lower numbers). Nothing missed means we are caught up at once.
 		const EstablishmentAck* ack = message.As<EstablishmentAck>();
 		if (resuming && ack->NextSeqNo > _inboundSeqNo)
 		{
 			std::cout << "Missed " << (ack->NextSeqNo - _inboundSeqNo) << " messages while away; recovering.\n";
+			_state = SessionState::Recovering;
 			_replayBelowSeq = ack->NextSeqNo;
 			_recoverNextFrom = _inboundSeqNo;
 			_recoverEnd = ack->NextSeqNo;
 			RequestNextRetransmitBatch();
 			_inboundSeqNo = ack->NextSeqNo;
 		}
+		else
+			_state = SessionState::Established;
 		PersistSequences();
 		return true;
 	}
@@ -218,11 +226,22 @@ public:
 	// Non-zero once a registered party id is in effect; 0 means on-demand mode.
 	uint64_t PartyDetailsListId() const { return _partyDetailsListId; }
 
-	// Claim the next order-request id, unique across every order and router on this session (echoed on every response, so it is not the per-order revision).
-	uint64_t NextOrderRequestId() { return _nextOrderRequestId++; }
+	// Build the next order-request id for `instrumentId`: a fresh generation packed with the instrument, so a BusinessReject — which echoes only this id, no ClOrdID — routes straight back to that instrument's router. Echoed on every response, so it is not the per-order revision.
+	OrderRequestId NextOrderRequestId(int32_t instrumentId) { return OrderRequestId{}.InstrumentId(instrumentId).Generation(_orderRequestIdGeneration++); }
 
 	// Adopt a party id registered elsewhere, so every order this session sends references it instead of dragging its own definition.
 	void SetPartyDetailsListId(uint64_t partyDetailsListId) { _partyDetailsListId = partyDetailsListId; }
+
+	// Pull every order this session has working at CME — the kill switch. The exchange does the
+	// cancelling, so it reaches even an order we have lost track of, and the OrderMassActionReport
+	// answering it names each one that was pulled. False when the session is down, in which case
+	// cancel-on-disconnect has already done the same job. The request is session-wide rather than
+	// one instrument's, so its order-request id carries no instrument — but it comes from the same
+	// generator, so it can never collide with an order's.
+	bool CancelAllOrders()
+	{
+		return SendOrder(NewOrderMassActionRequest(NextOrderRequestId(0), _config.Parties.Operator, _config.Parties.Location));
+	}
 
 	// Register the trading parties under a freshly minted id (independent of the session id, so a re-registration never collides with a list CME still holds); only the Order Entry Service Gateway accepts this, trading gateways demand id 0. False on any non-accepting reply.
 	bool RegisterPartyDetails()
@@ -285,29 +304,6 @@ public:
 		return false;
 	}
 
-	// Diagnostic: send one PartyDetailsDefinitionRequest with an explicit party id and print CME's reply, to probe which id values the session accepts. Returns the reply's template id (0 if none).
-	uint16_t ProbePartyDetails(uint64_t reqId)
-	{
-		// Step 1: Only meaningful on an open session.
-		if (_state != SessionState::Established)
-			return 0;
-
-		// Step 2: Send the request with the id exactly as given.
-		SendFramed(EncodePartyDetailsDefinitionRequest(_config.Parties, reqId, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer));
-		++_outboundSeqNo;
-
-		// Step 3: Print whatever comes back, keyed by the id we sent.
-		FramedMessage message{};
-		if (!ReceiveMessage(message))
-		{
-			std::cout << "  reqId=" << reqId << " -> no reply\n";
-			return 0;
-		}
-		std::cout << "  reqId=" << reqId << " -> " << ToObjectType(message.TemplateId) << ": "
-		          << ToJsonLine(message.TemplateId, message.Body) << "\n";
-		return message.TemplateId;
-	}
-
 	// Send one order-management message (new, cancel, or replace); the caller fills the order details and the gateway stamps the party id, sequence, and send time. An on-demand session first sends a PartyDetailsDefinitionRequest (id 0) that CME applies to what follows. False if the session is not open.
 	template <typename Message>
 	bool SendOrder(Message message)
@@ -354,7 +350,7 @@ public:
 	void Disconnect(const std::string& reason = "normal")
 	{
 		// Step 1: If a session is open, send a Terminate so CME closes its side tidily.
-		if (_state == SessionState::Established)
+		if (SessionOpen())
 		{
 			Terminate terminate{};
 			terminate.Reason = reason;
@@ -369,10 +365,38 @@ public:
 	}
 
 	// One reconnect attempt for a dropped session: alternate primary/backup addresses and log in again (a persistent gateway resumes the week's session); the owner paces the attempts. True once open again.
+	// One paced attempt to bring this session back and make it usable again: reconnect and log in,
+	// restore the settings a fresh logon clears, then drain the recovery replay so the exchange's view
+	// of our working orders has landed before anything new happens. True only when a session came back,
+	// so the owner can reconcile its orders against it. The party id is passed in because a logon
+	// clears the one this session held, and the registration itself is the owner's, made once for
+	// every segment on the service gateway.
+	bool MaybeReconnect(uint64_t partyDetailsListId)
+	{
+		// Step 1: Pace the attempts; the address alternation across attempts covers primary and backup.
+		const int64_t now = Tools::Timestamp::UtcNow().NanosSinceEpoch;
+		if (now < _nextReconnectNanos)
+			return false;
+		_nextReconnectNanos = now + 1'000'000'000LL;
+		std::cout << "Segment " << _segment.MarketSegmentID << " session down; reconnecting...\n";
+		if (!TryReconnect())
+			return false;
+
+		// Step 2: Session back — restore what the logon cleared, then drain the replay.
+		SetPartyDetailsListId(partyDetailsListId);
+		SetReceiveTimeout(1);
+		const int64_t drainDeadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + 3'000'000'000LL;
+		while (RecoveryOutstanding() && Tools::Timestamp::UtcNow().NanosSinceEpoch < drainDeadline)
+			Poll();
+		return true;
+	}
+
+private:
+	// Connect and log in once, now. MaybeReconnect is the paced entry point that finishes the job.
 	bool TryReconnect()
 	{
 		// Step 1: Nothing to do on a live session; otherwise start from a clean connection.
-		if (_state == SessionState::Established)
+		if (SessionOpen())
 			return true;
 		MarkConnectionDead();
 
@@ -405,6 +429,7 @@ public:
 	}
 
 	// True while a resume's recovery is still owed messages (drains via Poll).
+public:
 	bool RecoveryOutstanding() const { return _batchEnd != 0; }
 
 	// Test hook: kill the connection without a Terminate, as a network failure would, so the reconnect path can be exercised. Safe from another thread; the owner's next receive fails into the same dead-connection handling.
@@ -483,8 +508,8 @@ private:
 	// Send a heartbeat once half the keep-alive interval has elapsed since our last send; CME terminates a session silent for two intervals.
 	void MaybeSendKeepAlive()
 	{
-		// Step 1: Only meaningful once the session is open.
-		if (_state != SessionState::Established)
+		// Step 1: Only meaningful once the session is open — keep-alives run through recovery too.
+		if (!SessionOpen())
 			return;
 
 		// Step 2: Send at half the interval, so we are always comfortably inside it.
@@ -515,7 +540,8 @@ private:
 		if (_recoverNextFrom >= _recoverEnd)
 		{
 			_batchEnd = 0;
-			std::cout << "Recovery complete.\n";
+			_state = SessionState::Established;
+			std::cout << "Recovery complete; session ready for orders.\n";
 			FlushHoldback();
 			return;
 		}
@@ -539,14 +565,6 @@ private:
 			consumed += message.TotalLength;
 		}
 		_holdback.clear();
-	}
-
-	// Give up on the rest of the replay: nothing more to recover, close the batch, release everything held behind it.
-	void AbandonRecovery()
-	{
-		_recoverNextFrom = _recoverEnd;
-		_batchEnd = 0;
-		FlushHoldback();
 	}
 
 	// Mirror the sequence counters into the persistent store; callers persist BEFORE the message reaches the wire, so a crash replays as a benign gap (NotApplied resolves it) rather than a duplicate number that kills the session.
@@ -573,10 +591,9 @@ private:
 			}
 			case Terminate::TemplateId:
 			{
-				// CME is closing the session; record why and mark ourselves down.
-				std::cout << "CME Terminate: " << message.As<Terminate>()->ToString() << "\n";
-				_state = SessionState::Disconnected;
-				break;
+				// CME is closing the session; drop our side and raise it so the alert manager hears — the reconnect loop brings the session back.
+				MarkConnectionDead();
+				throw std::runtime_error("CME Terminate: " + message.As<Terminate>()->ToString());
 			}
 			case NotApplied::TemplateId:
 			{
@@ -593,21 +610,17 @@ private:
 				const uint32_t grantEnd = grant->FromSeqNo + grant->MsgCount;
 				if (_batchEnd != 0 && grantEnd != _batchEnd)
 				{
-					std::cout << "Recovery batch granted short of the request; the shortfall stays missed.\n";
-					if (grant->MsgCount == 0)
-						AbandonRecovery();
-					else
-						_batchEnd = grantEnd;
+					// A grant short of the request means part of the replay will never come — drop and raise it so recovery retries from scratch rather than reaching Established with a hole.
+					MarkConnectionDead();
+					throw std::runtime_error("Recovery batch granted short of the request: " + grant->ToString());
 				}
 				break;
 			}
 			case RetransmitReject::TemplateId:
 			{
-				// The recovery request failed — anything missed stays missed; make it loud.
-				std::cout << "CME RetransmitReject (missed messages NOT recovered): "
-				          << message.As<RetransmitReject>()->ToString() << "\n";
-				AbandonRecovery();
-				break;
+				// The recovery request failed; drop and raise it so recovery retries rather than reaching Established with missed messages.
+				MarkConnectionDead();
+				throw std::runtime_error("CME RetransmitReject (missed messages not recovered): " + message.As<RetransmitReject>()->ToString());
 			}
 			default:
 			{
@@ -626,12 +639,11 @@ private:
 					const uint8_t* frame = message.Body - MessagePrefixLength;
 					_holdback.insert(_holdback.end(), frame, frame + message.TotalLength);
 
-					// Liveness valve: a recovery CME never finishes must not dam the flow forever, so give up on ordering rather than starve the owner.
+					// A recovery CME never finishes must not grow the holdback without bound: drop and raise it so recovery retries from scratch rather than damming here (the held messages are uncounted, so the retry re-recovers them).
 					if (_holdback.size() > HoldbackLimitBytes)
 					{
-						std::cout << "Recovery stalled with " << _holdback.size()
-						          << " bytes held back; abandoning the replay to keep the flow alive.\n";
-						AbandonRecovery();
+						MarkConnectionDead();
+						throw std::runtime_error("Recovery stalled with " + std::to_string(_holdback.size()) + " bytes held back; retrying the session.");
 					}
 				}
 				else

@@ -28,25 +28,25 @@ int main(int argc, char** argv)
 		          << " one-to-one calendar spreads.\n\n";
 
 		// Step 2: Collect this root's futures and sort them by expiry (nearest first).
-		std::vector<const SecDef::Loaded*> futures;
-		for (const SecDef::Loaded& instrument : file.Instruments())
+		std::vector<const SecDef::SecDef*> futures;
+		for (const SecDef::SecDef& instrument : file.Instruments())
 		{
-			const Data::InstrumentHeader& header = instrument.Header.AsInstrumentHeader();
+			const Data::InstrumentHeader& header = instrument.InstrumentHeader128.AsInstrumentHeader();
 			if (header.InstrumentType == Data::InstrumentType::Future && header.Root.ToString() == root)
 				futures.push_back(&instrument);
 		}
-		std::sort(futures.begin(), futures.end(), [](const SecDef::Loaded* a, const SecDef::Loaded* b)
+		std::sort(futures.begin(), futures.end(), [](const SecDef::SecDef* a, const SecDef::SecDef* b)
 		{
-			return a->Header.AsFuture().ExpiryDate.NanosSinceEpoch < b->Header.AsFuture().ExpiryDate.NanosSinceEpoch;
+			return a->InstrumentHeader128.AsFuture().ExpiryDate.NanosSinceEpoch < b->InstrumentHeader128.AsFuture().ExpiryDate.NanosSinceEpoch;
 		});
 
 		// Step 3: Show the front few, with the ids and price scale an order needs.
 		std::cout << root << ": " << futures.size() << " futures. Nearest expiries:\n";
 		for (size_t i = 0; i < futures.size() && i < 6; ++i)
 		{
-			const SecDef::Loaded& f = *futures[i];
-			const Data::FutureHeader& fh = f.Header.AsFuture();
-			std::cout << "  SecurityID=" << f.SecurityID
+			const SecDef::SecDef& f = *futures[i];
+			const Data::FutureHeader& fh = f.InstrumentHeader128.AsFuture();
+			std::cout << "  SecurityID=" << f.SecurityID()
 			          << "  segment=" << f.MarketSegmentID
 			          << "  expiry=" << fh.ExpiryDate.ToDateString()
 			          << "  tick=" << fh.InstrumentHeader.TickSize
@@ -56,13 +56,13 @@ int main(int argc, char** argv)
 		}
 
 		// Step 4: Show one calendar spread on this root, with its two legs.
-		for (const SecDef::Loaded& instrument : file.Instruments())
+		for (const SecDef::SecDef& instrument : file.Instruments())
 		{
-			const Data::InstrumentHeader& header = instrument.Header.AsInstrumentHeader();
+			const Data::InstrumentHeader& header = instrument.InstrumentHeader128.AsInstrumentHeader();
 			if (header.InstrumentType == Data::InstrumentType::Spread && header.Root.ToString() == root)
 			{
-				const Data::SpreadHeader& sh = instrument.Header.AsSpread();
-				std::cout << "\nexample " << root << " calendar spread: SecurityID=" << instrument.SecurityID
+				const Data::SpreadHeader& sh = instrument.InstrumentHeader128.AsSpread();
+				std::cout << "\nexample " << root << " calendar spread: SecurityID=" << instrument.SecurityID()
 				          << "  segment=" << instrument.MarketSegmentID
 				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << sh.LongExpiryDate.ToDateString() << ")"
 				          << "  shortLeg=" << instrument.ShortLegSecurityID << " (" << sh.ShortExpiryDate.ToDateString() << ")\n";

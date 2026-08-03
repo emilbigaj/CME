@@ -16,6 +16,7 @@
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"
 #include "Hmac.hpp"
+#include "OrderIdAllocator.hpp"   // Execution::OrderId (the packed client order id)
 #include "String.hpp"
 #include "Timestamp.hpp"
 
@@ -137,6 +138,31 @@ inline void SetClientOrderId(Tools::StringN<20>& clOrdId, uint64_t clientOrderId
 	clOrdId.Set(buffer);
 }
 
+// Read the client order id back out of a report's text ClOrdID field, straight from the fixed chars — the exact inverse of SetClientOrderId, kept beside it so one place owns the encoding both ways.
+inline bool TryParseClientOrderId(const Tools::StringN<20>& clOrdId, Execution::OrderId& clientOrderId)
+{
+	const char* begin = reinterpret_cast<const char*>(clOrdId.Chars);
+	size_t length = 0;
+	while (length < clOrdId.Capacity && clOrdId.Chars[length] != 0) ++length;
+	return length > 0 && std::from_chars(begin, begin + length, clientOrderId.ClientOrderId).ec == std::errc{};
+}
+
+// The server's time-in-force as CME's. Immediate-or-cancel is what CME calls fill-and-kill — fill what
+// can be filled now, cancel the rest — so the names differ while the meaning does not. The auction
+// qualifiers have no time-in-force on Globex (auction participation rides on the order type), so they
+// are refused rather than quietly sent as a resting day order, which is what a silent default would do.
+inline bool TryGetTimeInForce(Execution::TimeInForce timeInForce, TimeInForce& wireTimeInForce)
+{
+	switch (timeInForce)
+	{
+		case Execution::TimeInForce::Day:               wireTimeInForce = TimeInForce::Day;            return true;
+		case Execution::TimeInForce::GoodTillCancel:    wireTimeInForce = TimeInForce::GoodTillCancel; return true;
+		case Execution::TimeInForce::ImmediateOrCancel: wireTimeInForce = TimeInForce::FillAndKill;    return true;
+		case Execution::TimeInForce::FillOrKill:        wireTimeInForce = TimeInForce::FillOrKill;     return true;
+		default:                                        return false;
+	}
+}
+
 // Set every shared optional order field to its "not present" sentinel in one place, so a zero mistaken for a real price or quantity can only go wrong here.
 template <typename Order>
 void SetUnusedOptionalFields(Order& order)
@@ -158,7 +184,7 @@ void SetUnusedOptionalFields(Order& order)
 }
 
 // Build a Limit NewOrderSingle; price is in units of ten-to-the-minus-nine, and the gateway fills SeqNum and SendingTimeEpoch on send.
-inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location, bool manual = false)
+inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t quantity, int64_t priceMantissa, TimeInForce timeInForce, uint64_t clientOrderId, const std::string& senderId, uint64_t partyDetailsListReqId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The order the strategy actually wants.
 	NewOrderSingle order{};
@@ -172,7 +198,7 @@ inline NewOrderSingle NewLimitOrder(int32_t securityId, SideReq side, uint32_t q
 	order.OrderRequestID = orderRequestId;
 	order.Location = location;
 	order.OrdType = OrderTypeReq::Limit;
-	order.TimeInForce = TimeInForce::Day;
+	order.TimeInForce = timeInForce;
 	order.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 
 	// Step 2: Everything optional we are not using, set to "not present".
@@ -199,7 +225,7 @@ inline OrderCancelRequest NewCancel(int32_t securityId, SideReq side, uint64_t e
 }
 
 // Build an OrderCancelReplaceRequest to move a working order to a new price/size by the exchange's own id; the gateway fills SeqNum and SendingTimeEpoch on send.
-inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint32_t quantity, int64_t priceMantissa, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
+inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, uint64_t exchangeOrderId, uint32_t quantity, int64_t priceMantissa, TimeInForce timeInForce, uint64_t clientOrderId, const std::string& senderId, uint64_t orderRequestId, const std::string& location, bool manual = false)
 {
 	// Step 1: The new price and size, referencing the working order.
 	OrderCancelReplaceRequest replace{};
@@ -213,13 +239,63 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	replace.OrderRequestID = orderRequestId;
 	replace.Location = location;
 	replace.OrdType = OrderTypeReq::Limit;
-	replace.TimeInForce = TimeInForce::Day;
+	replace.TimeInForce = timeInForce;
 	replace.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	replace.OFMOverride = OFMOverrideReq::Disabled;   // keep the order's queue position when possible
 
 	// Step 2: Everything optional we are not using, set to "not present".
 	SetUnusedOptionalFields(replace);
 	return replace;
+}
+
+// Build an OrderMassStatusRequest asking what this session still has working. Every optional filter is
+// left absent so the answer is as wide as it can be: scope is the session and firm, and an absent
+// time-in-force means day, good-till-cancel and good-till-date alike. This matters — a filter that
+// failed to match would come back as "nothing working" and condemn a live order. The gateway fills
+// SeqNum and SendingTimeEpoch on send.
+inline OrderMassStatusRequest NewOrderMassStatusRequest(uint64_t massStatusReqId, const std::string& senderId, const std::string& location, bool manual = false)
+{
+	constexpr int32_t Int32Null = 2147483647;   // Int32NULL not present
+	constexpr uint8_t ByteNull = 255;           // uInt8NULL not present
+
+	OrderMassStatusRequest request{};
+	request.MassStatusReqID = massStatusReqId;
+	request.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
+	request.SenderID = senderId;
+	request.Location = location;
+	request.MassStatusReqType = MassStatusReqTyp::AllOrders;               // the one required filter: every working order on this session and firm
+	request.OrdStatusReqType = static_cast<MassStatusOrdTyp>(ByteNull);    // absent: not narrowed to one operator or account
+	request.TimeInForce = static_cast<MassStatusTIF>(ByteNull);            // absent: day, good-till-cancel and good-till-date
+	request.SecurityID = Int32Null;                                       // absent: not one instrument
+	request.MarketSegmentID = ByteNull;                                    // absent: the session already is one segment
+	return request;
+}
+
+// Build an OrderMassActionRequest to pull every order this session has working — the kill switch.
+// Scope is the whole session and firm, and every optional narrowing filter is left absent, which CME
+// reads as "both sides, all order types, all day and good-till orders": a filter set here would leave
+// the orders it excluded resting, which is the one outcome a cancel-everything must never produce.
+// The gateway fills SeqNum and SendingTimeEpoch on send.
+inline OrderMassActionRequest NewOrderMassActionRequest(uint64_t orderRequestId, const std::string& senderId, const std::string& location, bool manual = false)
+{
+	constexpr int32_t Int32Null = 2147483647;   // Int32NULL not present
+	constexpr uint8_t ByteNull = 255;           // uInt8NULL / enumNULL not present
+	constexpr char CharNull = '\0';             // charNULL not present
+
+	OrderMassActionRequest request{};
+	request.OrderRequestID = orderRequestId;   // echoed on the report that answers this
+	request.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
+	request.SenderID = senderId;
+	request.Location = location;
+	request.MassActionScope = MassActionScope::All;                          // the one required filter: every working order on this session and firm
+	request.SecurityID = Int32Null;                                          // absent: not one instrument
+	request.MarketSegmentID = ByteNull;                                      // absent: the session already is one segment
+	request.MassCancelRequestType = static_cast<MassCxlReqTyp>(ByteNull);    // absent: not narrowed to one operator or account
+	request.Side = static_cast<SideNULL>(ByteNull);                          // absent: both sides
+	request.OrdType = static_cast<MassActionOrdTyp>(CharNull);               // absent: every order type
+	request.TimeInForce = static_cast<MassCancelTIF>(ByteNull);              // absent: day and good-till alike
+	request.LiquidityFlag = static_cast<BooleanNULL>(ByteNull);              // European regulated instruments only
+	return request;
 }
 
 // Build a framed PartyDetailsDefinitionRequest(518): registers the trading parties under `partyDetailsListReqId`, which every order references; the caller supplies the sequence number and send time.

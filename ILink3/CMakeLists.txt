@@ -8,6 +8,7 @@ add_library(ILink3Lib STATIC
 	"ILink3Config.hpp"
 	"Hmac.hpp"
 	"Wire.hpp"
+	"OrderRequestId.hpp"
 	"TcpConnection.hpp"
 	"CmeLogger.hpp"
 	"MarketSegmentGateway.hpp"

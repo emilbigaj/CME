@@ -28,18 +28,17 @@ struct CmeServerConfig
 	// The interface for the redundant B feeds (their own network path); empty = A only.
 	std::string MarketDataInterfaceIpB;
 	// Order-entry transport: "Kernel" (ordinary sockets, for bring-up and certification) or "TcpDirect" (Solarflare kernel bypass, for production).
-	std::string Transport = "Kernel";
+	std::string ILink3Transport = "Kernel";
 	// Market-data receive path: "Kernel" (ordinary multicast sockets) or "EfVi" (Solarflare kernel bypass, for production).
 	std::string MarketDataTransport = "Kernel";
-	bool StubLoggingServer = false;       // testing only: accept our own logging connections
 
 	// Check every required field is present; throws with the exact reason if not.
 	void Validate() const
 	{
 		if (ServerName.empty())
 			throw std::invalid_argument("CmeServerConfig: ServerName is required");
-		if (Transport != "Kernel" && Transport != "TcpDirect")
-			throw std::invalid_argument("CmeServerConfig: Transport must be Kernel or TcpDirect");
+		if (ILink3Transport != "Kernel" && ILink3Transport != "TcpDirect")
+			throw std::invalid_argument("CmeServerConfig: ILink3Transport must be Kernel or TcpDirect");
 		if (MarketDataTransport != "Kernel" && MarketDataTransport != "EfVi")
 			throw std::invalid_argument("CmeServerConfig: MarketDataTransport must be Kernel or EfVi");
 		if (ILink3ConfigPath.empty() || SecDefPath.empty() || ChannelConfigPath.empty() || MarketSegmentsPath.empty())
@@ -80,9 +79,8 @@ struct CmeServerConfig
 			"MarketSegmentsPath", &T::MarketSegmentsPath,
 			"MarketDataInterfaceIp", &T::MarketDataInterfaceIp,
 			"MarketDataInterfaceIpB", &T::MarketDataInterfaceIpB,
-			"Transport", &T::Transport,
-			"MarketDataTransport", &T::MarketDataTransport,
-			"StubLoggingServer", &T::StubLoggingServer);
+			"ILink3Transport", &T::ILink3Transport,
+			"MarketDataTransport", &T::MarketDataTransport);
 	};
 };
 

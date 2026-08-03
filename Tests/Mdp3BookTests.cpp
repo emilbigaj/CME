@@ -32,28 +32,28 @@ int main(int argc, char** argv)
 	{
 		// Step 1: The instrument tells us its channel and price scale.
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argv[2]);
-		const SecDef::Loaded* instrument = secdef.FindBySecurityId(securityId);
+		const SecDef::SecDef* instrument = secdef.GetBySecurityId(securityId);
 		if (instrument == nullptr)
 		{
 			std::cerr << "SecurityID " << securityId << " not found in secdef.\n";
 			return 1;
 		}
-		const double tickSize = instrument->Header.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
 		std::cout << "Instrument " << securityId << " on market-data channel " << instrument->Channel
 		          << ", tick " << tickSize << "\n";
 
 		// Step 2: Join the channel's incremental feed.
-		Mdp3::ChannelConfig config = Mdp3::ChannelConfig::Load(argv[1]);
-		const Mdp3::Channel* channel = config.FindChannel(instrument->Channel);
+		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
+		const Mdp3::ChannelConfig* channel = config.GetChannel(instrument->Channel);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << instrument->Channel << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::Connection* feed = channel->Find("I", 'A');
+		const Mdp3::ConnectionConfig* feed = channel->Get("I", 'A');
 		Mdp3::UdpReceiver receiver;
 		receiver.Join(feed->Ip, feed->Port, interfaceIp);
-		const Mdp3::Connection* snapshotFeed = channel->Find("S", 'A');
+		const Mdp3::ConnectionConfig* snapshotFeed = channel->Get("S", 'A');
 		Mdp3::UdpReceiver snapshotReceiver;
 		snapshotReceiver.Join(snapshotFeed->Ip, snapshotFeed->Port, interfaceIp, /*recvTimeoutMilliseconds*/ 1);
 		std::cout << "Joined " << feed->Id << " and " << snapshotFeed->Id << " on "
@@ -73,7 +73,7 @@ int main(int argc, char** argv)
 				levels[count++] = enumerator.Current();
 			return count;
 		};
-		builder.Subscribe(securityId, /*instrumentId*/ 0, tickSize, instrument->DisplayFactor);
+		builder.Subscribe(securityId, /*instrumentId*/ 0, tickSize, instrument->DisplayFactor());
 		builder.OnMarketByPrice = [&](Data::MarketByPrice&, std::span<uint8_t> span)
 		{
 			++updates;

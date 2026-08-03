@@ -30,14 +30,14 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: The channel's incremental feed address.
-		Mdp3::ChannelConfig config = Mdp3::ChannelConfig::Load(argv[1]);
-		const Mdp3::Channel* channel = config.FindChannel(channelId);
+		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
+		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::Connection* incremental = channel->Find("I", feed);
+		const Mdp3::ConnectionConfig* incremental = channel->Get("I", feed);
 		if (incremental == nullptr)
 		{
 			std::cerr << "channel " << channelId << " has no incremental feed " << feed << ".\n";

@@ -26,7 +26,7 @@ namespace Mdp3
 
 // One feed of a channel: where to listen, tagged by CME's own type codes — I incremental,
 // S snapshot, N instrument replay, H historical replay (TCP); SMBO/NMBO order-book feeds we do not use yet.
-struct Connection
+struct ConnectionConfig
 {
 	std::string Id;         // e.g. "310IA"
 	std::string FeedType;   // "I", "S", "N", "H", "SMBO", ...
@@ -41,30 +41,30 @@ struct Connection
 };
 
 // One market-data channel: its identity, the product codes it carries, and its feeds.
-struct Channel
+struct ChannelConfig
 {
 	int32_t Id = 0;
 	std::string Label;
 	std::vector<std::string> Products;      // product codes, e.g. "ES"
-	std::vector<Connection> Connections;
+	std::vector<ConnectionConfig> Connections;
 
 	// Find a feed by type code and side, or null if the channel has none.
-	const Connection* Find(const std::string& feedType, char feed) const
+	const ConnectionConfig* Get(const std::string& feedType, char feed) const
 	{
-		for (const Connection& connection : Connections)
+		for (const ConnectionConfig& connection : Connections)
 			if (connection.FeedType == feedType && connection.Feed == feed)
 				return &connection;
 		return nullptr;
 	}
 };
 
-class ChannelConfig
+class ChannelConfigs
 {
-	std::vector<Channel> _channels;
+	std::vector<ChannelConfig> _channels;
 
 public:
 	// Read and parse the whole file; throws if it cannot be opened.
-	static ChannelConfig Load(const std::filesystem::path& filePath)
+	static ChannelConfigs Load(const std::filesystem::path& filePath)
 	{
 		// Step 1: Read the file whole — it is half a megabyte, parsed once.
 		std::ifstream stream(filePath);
@@ -75,7 +75,7 @@ public:
 		const std::string xml = buffer.str();
 
 		// Step 2: Walk the <channel ...> ... </channel> blocks.
-		ChannelConfig config;
+		ChannelConfigs config;
 		size_t at = 0;
 		while (true)
 		{
@@ -91,12 +91,12 @@ public:
 		return config;
 	}
 
-	const std::vector<Channel>& Channels() const { return _channels; }
+	const std::vector<ChannelConfig>& Channels() const { return _channels; }
 
 	// Find a channel by its id, or null if the file has none.
-	const Channel* FindChannel(int32_t channelId) const
+	const ChannelConfig* GetChannel(int32_t channelId) const
 	{
-		for (const Channel& channel : _channels)
+		for (const ChannelConfig& channel : _channels)
 			if (channel.Id == channelId)
 				return &channel;
 		return nullptr;
@@ -104,10 +104,10 @@ public:
 
 private:
 	// Parse one channel block: its attributes, product codes, and connection entries.
-	static Channel ParseChannel(std::string_view block)
+	static ChannelConfig ParseChannel(std::string_view block)
 	{
 		// Step 1: The channel's own attributes.
-		Channel channel;
+		ChannelConfig channel;
 		channel.Id = static_cast<int32_t>(ParseInt(Attribute(block, "id")));
 		channel.Label = std::string(Attribute(block, "label"));
 
@@ -139,9 +139,9 @@ private:
 	}
 
 	// Parse one connection entry from its child elements.
-	static Connection ParseConnection(std::string_view block)
+	static ConnectionConfig ParseConnection(std::string_view block)
 	{
-		Connection connection;
+		ConnectionConfig connection;
 		connection.Id = std::string(Attribute(block, "id"));
 		connection.FeedType = std::string(Attribute(block, "feed-type"));
 		connection.Type = std::string(ElementText(block, "type"));

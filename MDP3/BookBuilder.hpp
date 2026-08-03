@@ -24,7 +24,6 @@
 #include "Timestamp.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -181,7 +180,7 @@ public:
 				{
 					const SecurityStatus& status = *message.As<SecurityStatus>();
 					++StatusChanges;
-					if (Find(status.SecurityID) >= 0)
+					if (Get(status.SecurityID) >= 0)
 						std::cout << "BookBuilder: trading status for " << status.SecurityID << ": "
 						          << Mdp3::ToJsonLine(SecurityStatus::TemplateId, message.Body) << "\n";
 					break;
@@ -214,7 +213,7 @@ public:
 
 private:
 	// The subscription slot for an exchange id, or -1 if not subscribed; binary search over the small sorted index, no hashing.
-	int32_t Find(int32_t securityId) const
+	int32_t Get(int32_t securityId) const
 	{
 		int32_t low = 0;
 		int32_t high = static_cast<int32_t>(_bySecurityId.size()) - 1;
@@ -240,7 +239,7 @@ private:
 		const bool isBid = entry.MDEntryType == MDEntryTypeBook::Bid;
 		if (!isBid && entry.MDEntryType != MDEntryTypeBook::Offer)
 			return;
-		const int32_t slot = Find(entry.SecurityID);
+		const int32_t slot = Get(entry.SecurityID);
 		if (slot < 0)
 			return;
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
@@ -335,7 +334,7 @@ private:
 	void RebuildFromSnapshot(const SnapshotFullRefresh& snapshot, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		// Step 1: Only subscribed instruments still awaiting their snapshot.
-		const int32_t slot = Find(snapshot.SecurityID);
+		const int32_t slot = Get(snapshot.SecurityID);
 		if (slot < 0)
 			return;
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
@@ -457,7 +456,7 @@ private:
 			const bool isBid = level.MDEntryType == MDEntryTypeBook::Bid;
 			if (!isBid && level.MDEntryType != MDEntryTypeBook::Offer)
 				continue;
-			const int32_t slot = Find(level.SecurityID);
+			const int32_t slot = Get(level.SecurityID);
 			if (slot < 0)
 				continue;
 
@@ -478,7 +477,7 @@ private:
 				continue;
 			if (entry.MDEntryPx.Mantissa == INT64_MAX)
 				continue;   // price not present
-			const int32_t slot = Find(entry.SecurityID);
+			const int32_t slot = Get(entry.SecurityID);
 			if (slot < 0)
 				continue;
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
@@ -500,7 +499,7 @@ private:
 	// Publish one trade as the server's trade tick.
 	void PublishTrade(const MDIncrementalRefreshTradeSummary_NoMDEntries& entry, uint64_t transactTime, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
-		const int32_t slot = Find(entry.SecurityID);
+		const int32_t slot = Get(entry.SecurityID);
 		if (slot < 0)
 			return;
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];

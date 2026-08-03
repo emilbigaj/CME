@@ -8,7 +8,7 @@
 //
 // The mapping is a property of the machine, not the environment — the same segment layout
 // serves New Release and Production — so each environment keeps an identical copy beside its
-// server settings (/mnt/S/CME/<Environment>/Config/MarketSegments.json), referenced from there.
+// server settings (/mnt/S/CME/<Environment>/Config/MarketSegmentAllocations.json), referenced from there.
 
 #include "Json.hpp"
 
@@ -44,8 +44,8 @@ struct MarketSegmentAllocation
 		using T = MarketSegmentAllocation;
 		static constexpr auto value = glz::object(
 			"Name", &T::Name,
-			"MarketSegmentID", &T::MarketSegmentId,
-			"Channel", &T::ChannelId,
+			"MarketSegmentId", &T::MarketSegmentId,
+			"ChannelId", &T::ChannelId,
 			"CoreGroupId", &T::CoreGroupId,
 			"MarketDataCore", &T::MarketDataCore,
 			"ExecutionCore", &T::ExecutionCore);
@@ -53,7 +53,7 @@ struct MarketSegmentAllocation
 };
 
 // The full segment list, loaded from its own settings file.
-struct MarketSegments
+struct MarketSegmentAllocations
 {
 	std::vector<MarketSegmentAllocation> Segments;
 
@@ -70,7 +70,7 @@ struct MarketSegments
 			if (segment.Name.empty())
 				throw std::invalid_argument("MarketSegments: a segment needs a Name");
 			if (segment.MarketSegmentId <= 0 || segment.ChannelId <= 0)
-				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentID and Channel");
+				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentId and ChannelId");
 			if (segment.CoreGroupId < 1 || segment.CoreGroupId > 7)
 				throw std::invalid_argument("MarketSegments: CoreGroupId must be 1..7 (0 is admin)");
 			for (const MarketSegmentAllocation& other : Segments)
@@ -80,7 +80,7 @@ struct MarketSegments
 	}
 
 	// Read a settings file, check it, and return the segments; throws on a bad file.
-	static MarketSegments Load(const std::filesystem::path& filePath)
+	static MarketSegmentAllocations Load(const std::filesystem::path& filePath)
 	{
 		// Step 1: Open and read the file whole.
 		std::ifstream stream(filePath);
@@ -90,9 +90,9 @@ struct MarketSegments
 		buffer << stream.rdbuf();
 
 		// Step 2: Parse and validate before handing it back.
-		MarketSegments segments = Tools::Json::Deserialize<MarketSegments>(buffer.str());
-		segments.Validate();
-		return segments;
+		MarketSegmentAllocations marketSegmentAllocations = Tools::Json::Deserialize<MarketSegmentAllocations>(buffer.str());
+		marketSegmentAllocations.Validate();
+		return marketSegmentAllocations;
 	}
 
 	std::string ToString() const
@@ -102,7 +102,7 @@ struct MarketSegments
 
 	struct glaze
 	{
-		using T = MarketSegments;
+		using T = MarketSegmentAllocations;
 		static constexpr auto value = glz::object(
 			"MarketSegments", &T::Segments);
 	};

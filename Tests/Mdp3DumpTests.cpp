@@ -32,14 +32,14 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: Find the requested feed of the channel.
-		Mdp3::ChannelConfig config = Mdp3::ChannelConfig::Load(argv[1]);
-		const Mdp3::Channel* channel = config.FindChannel(channelId);
+		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
+		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::Connection* feed = channel->Find(feedPick.substr(0, feedPick.size() - 1), feedPick.back());
+		const Mdp3::ConnectionConfig* feed = channel->Get(feedPick.substr(0, feedPick.size() - 1), feedPick.back());
 		if (feed == nullptr || !feed->IsUdp())
 		{
 			std::cerr << "feed " << feedPick << " not on channel " << channelId << ".\n";

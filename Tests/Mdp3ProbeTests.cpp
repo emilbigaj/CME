@@ -26,7 +26,7 @@ namespace
 // What one joined feed has delivered so far.
 struct FeedProbe
 {
-	const Mdp3::Connection* Connection = nullptr;
+	const Mdp3::ConnectionConfig* Connection = nullptr;
 	Mdp3::UdpReceiver Receiver;
 	uint64_t Packets = 0;
 	uint64_t Bytes = 0;
@@ -50,15 +50,15 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: Find the channel and show what we are about to join.
-		Mdp3::ChannelConfig config = Mdp3::ChannelConfig::Load(argv[1]);
-		const Mdp3::Channel* channel = config.FindChannel(channelId);
+		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
+		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config (" << config.Channels().size() << " channels).\n";
 			return 1;
 		}
 		std::cout << "Channel " << channel->Id << ": " << channel->Label << "\n";
-		for (const Mdp3::Connection& connection : channel->Connections)
+		for (const Mdp3::ConnectionConfig& connection : channel->Connections)
 			std::cout << "  " << connection.Id << "  " << connection.Type << " " << connection.Feed
 			          << "  " << connection.Protocol << "  " << (connection.IsUdp() ? connection.Ip : connection.HostIp)
 			          << ":" << connection.Port << "\n";
@@ -67,7 +67,7 @@ int main(int argc, char** argv)
 		std::vector<FeedProbe> probes;
 		for (const char* pick : {"I:A", "I:B", "S:A"})
 		{
-			const Mdp3::Connection* connection = channel->Find(std::string(1, pick[0]), pick[2]);
+			const Mdp3::ConnectionConfig* connection = channel->Get(std::string(1, pick[0]), pick[2]);
 			if (connection == nullptr || !connection->IsUdp())
 				continue;
 			FeedProbe& probe = probes.emplace_back();
@@ -115,7 +115,7 @@ int main(int argc, char** argv)
 		}
 
 		// Step 5: The TCP replay service as an independent reachability signal.
-		const Mdp3::Connection* replay = channel->Find("H", 'A');
+		const Mdp3::ConnectionConfig* replay = channel->Get("H", 'A');
 		if (replay != nullptr)
 		{
 			try

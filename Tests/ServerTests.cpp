@@ -58,30 +58,28 @@ int main(int argc, char** argv)
 
 	try
 	{
-		// Step 1: The pieces the server needs: settings, the instrument file, and a stub logging server.
+		// Step 1: The pieces the server needs: settings and the instrument file. A logging server must
+		// already be listening beside this test — the hub connects out to it as it is built.
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(argv[1]);
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argv[2]);
-		Mdp3::ChannelConfig channels = Mdp3::ChannelConfig::Load(argv[3]);
-		const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath("CME");
-		Socket::ServerSocket loggingStub(Provider::Context::GetLoggingServerDirectoryPath(serverDirectory).string(), 8);
-		loggingStub.Listen();
-		// Stop the stub's listen thread on every exit path, or a joinable thread in a destructor terminates the process during unwind.
-		struct StubGuard { Socket::ServerSocket& Stub; ~StubGuard() { Stub.Dispose(); } } stubGuard{loggingStub};
+		Mdp3::ChannelConfigs channels = Mdp3::ChannelConfigs::Load(argv[3]);
+		const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath("CME");   // the hub a strategy connects to, in step 3
 
 		// Step 2: Start the CME server: the E-mini S&P segment on core group 2.
 		Server::CmeServerConfig serverConfig;
 		serverConfig.ServerName = "CME";
 		serverConfig.MarketDataInterfaceIp = "10.210.19.34";
-		Server::MarketSegments marketSegments;
+		Server::MarketSegmentAllocations marketSegments;
 		marketSegments.Segments = {Server::MarketSegmentAllocation{"S&P 500", /*MarketSegmentId*/ 64, /*ChannelId*/ 310,
 			/*CoreGroupId*/ 2, /*MarketDataCore*/ 8, /*ExecutionCore*/ 9}};
 		Server::CmeServer cme(serverConfig, marketSegments, config, secdef, channels);
-		const int32_t instrumentHeaderId = cme.FindInstrumentHeaderId(securityId);
-		if (instrumentHeaderId < 0)
+		const SecDef::SecDef* loaded = secdef.GetBySecurityId(securityId);
+		if (loaded == nullptr)
 		{
-			std::cerr << "SecurityID " << securityId << " is not in the committed catalog.\n";
+			std::cerr << "SecurityID " << securityId << " is not in the loaded security definitions.\n";
 			return 1;
 		}
+		const int32_t instrumentHeaderId = static_cast<int32_t>(loaded - secdef.Instruments().data());   // catalog order == header id
 		cme.Start();
 		std::cout << "Server started; sessions open." << std::endl;
 
@@ -121,8 +119,8 @@ int main(int argc, char** argv)
 		std::cout << "Algo set live." << std::endl;
 
 		// Step 5: Wait for the live book, then rest one tick below the best bid — genuine quantity ahead, low fill chance.
-		const SecDef::Loaded& instrument = *secdef.FindBySecurityId(securityId);
-		const double tickSize = instrument.Header.AsInstrumentHeader().TickSize;
+		const SecDef::SecDef& instrument = *secdef.GetBySecurityId(securityId);
+		const double tickSize = instrument.InstrumentHeader128.AsInstrumentHeader().TickSize;
 		Socket::SharedArray<Data::MarketByPrice64> books(serverDirectory.string() + "MarketsByPrice", 64, Tools::Access::Read);
 		Data::MarketByPrice64 book{};
 		const int64_t bookWait = Tools::Timestamp::UtcNow().NanosSinceEpoch;

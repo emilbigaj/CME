@@ -33,20 +33,20 @@ int main(int argc, char** argv)
 	{
 		// Step 2a: Look the instrument up to get its market segment and today's price band.
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(secdefPath);
-		const SecDef::Loaded* instrument = secdef.FindBySecurityId(securityId);
+		const SecDef::SecDef* instrument = secdef.GetBySecurityId(securityId);
 		if (instrument == nullptr)
 		{
 			std::cerr << "SecurityID " << securityId << " not found in secdef.\n";
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->Header.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
 		// A resting buy a few ticks below the prior-settle anchor: inside CME's tight dynamic price band, but below the market so it rests rather than fills.
 		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 		const double priceDisplay = (std::floor(anchor / tickSize) - 4.0) * tickSize;
 		// The wire carries the Globex price (conventional / DisplayFactor) as a PRICE9 mantissa.
-		const int64_t globexPrice = std::llround(priceDisplay / instrument->DisplayFactor);
+		const int64_t globexPrice = std::llround(priceDisplay / instrument->DisplayFactor());
 		const int64_t priceMantissa = globexPrice * 1'000'000'000LL;
 		std::cout << "Instrument " << securityId << " on segment " << marketSegmentId
 		          << ": resting buy at " << priceDisplay << " (globex " << globexPrice
@@ -57,7 +57,7 @@ int main(int argc, char** argv)
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(configPath);
 		ILink3::CmeLoggerManager loggerManager;
 		ILink3::CmeLogger& logger = loggerManager.NewLogger(
-			ILink3::CmeLoggerManager::LogDirectory("/mnt/S", config.Environment, marketSegmentId), marketSegmentId);
+			config.Environment, marketSegmentId);
 		loggerManager.Start();
 
 		// Step 3: Register the parties on the Service Gateway if configured, so the order references the registered id; on any failure the id stays 0 and the order falls back to on-demand.
@@ -65,7 +65,7 @@ int main(int argc, char** argv)
 		if (config.ServiceGatewayMarketSegmentID != 0)
 		{
 			ILink3::CmeLogger& serviceLogger = loggerManager.NewLogger(
-				ILink3::CmeLoggerManager::LogDirectory("/mnt/S", config.Environment, config.ServiceGatewayMarketSegmentID), config.ServiceGatewayMarketSegmentID);
+				config.Environment, config.ServiceGatewayMarketSegmentID);
 			ILink3::MarketSegmentGateway serviceGateway(config, config.ServiceGatewayMarketSegmentID, &serviceLogger);
 			serviceGateway.Connect();
 			if (serviceGateway.Logon() && serviceGateway.RegisterPartyDetails())
@@ -96,7 +96,7 @@ int main(int argc, char** argv)
 		          << (partyDetailsListId != 0 ? "registered parties" : "on-demand parties") << ")...\n";
 
 		// Step 6: Send one Limit buy of 1 lot at the resting price; registered mode sends the order alone referencing the id, on-demand pairs it with a definition (id 0).
-		ILink3::NewOrderSingle order = ILink3::NewLimitOrder( securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa,
+		ILink3::NewOrderSingle order = ILink3::NewLimitOrder( securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa, ILink3::TimeInForce::Day,
 			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.Operator,
 			/*partyDetailsListReqId*/ 0, /*orderRequestId*/ 1, /*location*/ config.Parties.Location);
 		gateway.SendOrder(order);

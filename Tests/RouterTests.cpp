@@ -34,14 +34,14 @@ int main(int argc, char** argv)
 	{
 		// Step 1: Look the instrument up for its segment, tick, display factor, and settle anchor.
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(secdefPath);
-		const SecDef::Loaded* instrument = secdef.FindBySecurityId(securityId);
+		const SecDef::SecDef* instrument = secdef.GetBySecurityId(securityId);
 		if (instrument == nullptr)
 		{
 			std::cerr << "SecurityID " << securityId << " not found in secdef.\n";
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->Header.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
 		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 		// The server thinks in ticks: a resting buy four ticks below the settle anchor.
@@ -51,12 +51,12 @@ int main(int argc, char** argv)
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(configPath);
 		ILink3::CmeLoggerManager loggerManager;
 		ILink3::CmeLogger& logger = loggerManager.NewLogger(
-			ILink3::CmeLoggerManager::LogDirectory("/mnt/S", config.Environment, marketSegmentId), marketSegmentId);
+			config.Environment, marketSegmentId);
 		loggerManager.Start();
 		ILink3::MarketSegmentGateway gateway(config, marketSegmentId, &logger);
 
 		// Step 3: Build the router for this instrument and print whatever it publishes.
-		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor, config.Parties.Operator, config.Parties.Location);
+		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor(), config.Parties.Operator, config.Parties.Location);
 		// Stand in for the server's shared order state: capture what the router publishes and hand it back, so it can read the order's existence and exchange id.
 		bool isResting = false;
 		Execution::OrderState lastState{};
@@ -78,7 +78,7 @@ int main(int argc, char** argv)
 		// Step 4: Feed every execution report the gateway hands back into the router.
 		gateway.BusinessMessage = [&](const ILink3::FramedMessage& message)
 		{
-			router.OnExecutionReport(message);
+			router.OnBusinessMessage(message);
 		};
 
 		// Step 5: Log in.

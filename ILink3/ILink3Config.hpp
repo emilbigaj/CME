@@ -11,6 +11,9 @@
 
 #include "Json.hpp"      // Tools::Json (reads/writes these structs as text)
 #include "String.hpp"    // Tools::StringN (fixed-width text fields)
+#include "Context.hpp"   // Provider::Context::RootDirectoryPath (the machine's durable root)
+
+#include <magic_enum.hpp>   // environment enum -> directory name
 
 #include <cstdint>
 #include <filesystem>
@@ -28,6 +31,19 @@ enum class Environment : uint8_t
 {
 	Cert = 0, NewRelease = 1, Production = 2,
 };
+
+// Everything this venue keeps on disk — message logs, session state — lives under one directory,
+// itself under the machine's single durable root. Derived here so no caller spells out either.
+inline std::filesystem::path GetCmeDirectoryPath()
+{
+	return Provider::Context::RootDirectoryPath / "CME";
+}
+
+// One directory per environment, named by the enum through magic_enum so there is no table to keep in sync.
+inline std::filesystem::path GetEnvironmentDirectoryPath(Environment environment)
+{
+	return GetCmeDirectoryPath() / std::string(magic_enum::enum_name(environment));
+}
 
 // Holds the account secret: read and written at full fidelity (the key survives a load/save
 // round trip), but masked by the owning config's ToString() so a stray log line never leaks it.
@@ -192,7 +208,7 @@ struct ILink3Config
 	PartyDetailsConfig Parties;
 
 	// Find the gateway entry for a market-segment id, or null if the config has none.
-	const MarketSegment* TryFindMarketSegment(int32_t marketSegmentId) const
+	const MarketSegment* TryGetMarketSegment(int32_t marketSegmentId) const
 	{
 		// Step 1: Linear scan — the list is short (a couple dozen entries at most).
 		for (const MarketSegment& segment : MarketSegments)
@@ -234,7 +250,7 @@ struct ILink3Config
 			throw std::invalid_argument("ILink3Config: KeepAliveIntervalMs must be 5000..60000");
 
 		// Step 5: A configured service gateway must be addressable like any other segment.
-		if (ServiceGatewayMarketSegmentID != 0 && TryFindMarketSegment(ServiceGatewayMarketSegmentID) == nullptr)
+		if (ServiceGatewayMarketSegmentID != 0 && TryGetMarketSegment(ServiceGatewayMarketSegmentID) == nullptr)
 			throw std::invalid_argument("ILink3Config: ServiceGatewayMarketSegmentID " + std::to_string(ServiceGatewayMarketSegmentID) + " is not in MarketSegments");
 	}
 

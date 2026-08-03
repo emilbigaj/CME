@@ -22,10 +22,6 @@ target_link_libraries(ILink3Order PRIVATE ILink3Lib SecDefLib)
 add_executable(ILink3DumpParty "DumpPartyDetails.cpp")
 target_link_libraries(ILink3DumpParty PRIVATE ILink3Lib)
 
-# Live diagnostic: probe which PartyDetailsListReqID values CME accepts (id 0 vs non-zero).
-add_executable(ILink3ProbeParty "ProbePartyDetails.cpp")
-target_link_libraries(ILink3ProbeParty PRIVATE ILink3Lib)
-
 # Offline: load a secdef file, report future/spread counts, list a product's front contracts.
 add_executable(SecDefTests "SecDefTests.cpp")
 target_link_libraries(SecDefTests PRIVATE SecDefLib)
@@ -33,6 +29,15 @@ target_link_libraries(SecDefTests PRIVATE SecDefLib)
 # Live: feed the InstrumentRouter a server order intent; it sends an iLink3 order and reconciles.
 add_executable(ILink3Router "RouterTests.cpp")
 target_link_libraries(ILink3Router PRIVATE ILink3Lib SecDefLib)
+
+# Offline: feed the InstrumentRouter a synthetic spread trade; check the spread state and two leg fills.
+add_executable(RouterSpreadTests "RouterSpreadTests.cpp")
+target_link_libraries(RouterSpreadTests PRIVATE ILink3Lib)
+
+# Offline: the working-order reconcile's wire layer — the mass-status request's absent filters and
+# the client order id round trip its answer is matched by.
+add_executable(MassStatusTests "MassStatusTests.cpp")
+target_link_libraries(MassStatusTests PRIVATE ILink3Lib)
 
 # Live: the whole trading-server seam — strategy wire protocol in, iLink3 out, states back.
 add_executable(CmeServerTests "ServerTests.cpp")

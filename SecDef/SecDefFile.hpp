@@ -32,10 +32,9 @@ namespace SecDef
 // One instrument from the file: the HFT header the server will commit, plus the exchange ids the
 // header itself does not carry (routing and market-data identity); a spread also keeps its two leg
 // SecurityIDs so the legs can be resolved to allocated instruments later.
-struct Loaded
+struct SecDef
 {
-	Data::InstrumentHeader128 Header;   // the Future or Spread variant, ready for the catalog
-	int32_t SecurityID = 0;             // CME tag 48 — names the instrument on every order (wire)
+	Data::InstrumentHeader128 InstrumentHeader128;   // the Future or Spread variant, ready for the catalog (carries the exchange SecurityID as ExchangeInstrumentId)
 	int32_t MarketSegmentID = 0;        // CME tag 1300 — which order-entry gateway to route to
 	int32_t Channel = 0;                // CME tag 1180 — the market-data channel it publishes on
 	int32_t LongLegSecurityID = 0;      // spread only: the buy leg's SecurityID
@@ -46,13 +45,15 @@ struct Loaded
 	double HighLimitPrice = 0.0;        // tag 1149 — highest valid order price today
 	double ReferencePrice = 0.0;        // tag 1150 — prior settlement price
 
-	// tag 9787: conventional price = Globex wire price x this; divide a conventional price by it to get the Globex price an order sends.
-	double DisplayFactor = 1.0;         // tag 9787
+	// The exchange SecurityID and price scale live on the catalog header; read them straight from it so nothing is stored twice.
+	int32_t SecurityID() const { return InstrumentHeader128.AsInstrumentHeader().ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
+	double TickSize() const { return InstrumentHeader128.AsInstrumentHeader().TickSize; }                  // conventional (display) tick
+	double DisplayFactor() const { return InstrumentHeader128.AsInstrumentHeader().DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
 };
 
 class SecDefFile
 {
-	std::vector<Loaded> _instruments;
+	std::vector<SecDef> _instruments;
 	std::unordered_map<int32_t, size_t> _bySecurityId;    // SecurityID -> index into _instruments
 	std::unordered_map<std::string, int32_t> _bySymbol;   // exchange symbol -> SecurityID
 	size_t _futureCount = 0;
@@ -70,7 +71,7 @@ public:
 		SecDefFile file;
 
 		// Step 2: First pass — build every future now; set spread lines aside (they need their legs' expiries).
-		std::vector<Loaded> pendingSpreads;
+		std::vector<SecDef> pendingSpreads;
 		std::string line;
 		while (std::getline(stream, line))
 		{
@@ -84,28 +85,28 @@ public:
 		}
 
 		// Step 3: Second pass — resolve each spread's legs against the futures, then add it.
-		for (Loaded& spread : pendingSpreads)
+		for (SecDef& spread : pendingSpreads)
 			file.ResolveAndAddSpread(spread);
 
 		return file;
 	}
 
-	const std::vector<Loaded>& Instruments() const { return _instruments; }
+	const std::vector<SecDef>& Instruments() const { return _instruments; }
 	size_t FutureCount() const { return _futureCount; }
 	size_t SpreadCount() const { return _spreadCount; }
 
 	// Find an instrument by its exchange SecurityID, or null if we did not load it.
-	const Loaded* FindBySecurityId(int32_t securityId) const
+	const SecDef* GetBySecurityId(int32_t securityId) const
 	{
 		auto it = _bySecurityId.find(securityId);
 		return it == _bySecurityId.end() ? nullptr : &_instruments[it->second];
 	}
 
 	// Find an instrument by its exchange symbol (e.g. "ESZ5"), or null if not present.
-	const Loaded* FindBySymbol(const std::string& symbol) const
+	const SecDef* GetBySymbol(const std::string& symbol) const
 	{
 		auto it = _bySymbol.find(symbol);
-		return it == _bySymbol.end() ? nullptr : FindBySecurityId(it->second);
+		return it == _bySymbol.end() ? nullptr : GetBySecurityId(it->second);
 	}
 
 private:
@@ -237,85 +238,85 @@ private:
 		header.CoreGroupId = 0;                 // assigned per server segment map at commit time
 		header.Exchange = Tools::String8(p.Exchange);
 		header.Root = Tools::String8(p.Root);
+		header.ExchangeInstrumentId = p.SecurityID;   // CME tag 48 — the exchange SecurityID
 		header.InstrumentHeaderId = -1;         // assigned when committed to the server catalog
 		header.InstrumentId = -1;               // assigned when a client allocates it
 		// Conventional (display) tick = raw increment x display factor (E-mini S&P 500: 25 x 0.01 = 0.25 index points).
 		const double tickSize = p.MinPriceIncrement * p.DisplayFactor;
 		header.TickSize = tickSize;
 		header.InverseTickSize = tickSize > 0.0 ? 1.0 / tickSize : 0.0;
+		header.DisplayFactor = p.DisplayFactor;       // CME tag 9787 — Globex wire price x this = conventional price
 		// Trading status starts Unknown (the zero-initialized default); the live feed sets it.
 	}
 
-	// Copy the exchange ids and today's price band (scaled to conventional prices) onto a record.
-	static void FillLoadedIds(Loaded& loaded, const Parsed& p)
+	// Copy the routing ids and today's price band (scaled to conventional prices) onto a record; the exchange id and price scale are set on the header itself.
+	static void FillLoadedIds(SecDef& secDef, const Parsed& p)
 	{
-		loaded.SecurityID = p.SecurityID;
-		loaded.MarketSegmentID = p.MarketSegmentID;
-		loaded.Channel = p.Channel;
-		loaded.LowLimitPrice = p.LowLimitRaw * p.DisplayFactor;
-		loaded.HighLimitPrice = p.HighLimitRaw * p.DisplayFactor;
-		loaded.ReferencePrice = p.ReferenceRaw * p.DisplayFactor;
-		loaded.DisplayFactor = p.DisplayFactor;
+		secDef.MarketSegmentID = p.MarketSegmentID;
+		secDef.Channel = p.Channel;
+		secDef.LowLimitPrice = p.LowLimitRaw * p.DisplayFactor;
+		secDef.HighLimitPrice = p.HighLimitRaw * p.DisplayFactor;
+		secDef.ReferencePrice = p.ReferenceRaw * p.DisplayFactor;
 	}
 
 	// Build a future header from a parsed line.
-	static Loaded BuildFuture(const Parsed& p)
+	static SecDef BuildFuture(const Parsed& p)
 	{
-		Loaded loaded;
-		FillLoadedIds(loaded, p);
+		SecDef secDef;
+		FillLoadedIds(secDef, p);
 
-		Data::FutureHeader& future = loaded.Header.AsFuture();
+		Data::FutureHeader& future = secDef.InstrumentHeader128.AsFuture();
 		FillCommon(future.InstrumentHeader, p, Data::InstrumentType::Future);
 		future.Multiplier = p.Multiplier;
 		future.ExpiryDate = p.Expiry;
 		future.ExpiryType = p.ExpiryType;
-		return loaded;
+		return secDef;
 	}
 
 	// Build the parts of a spread header known from its own line; its legs' expiries are filled in later.
-	static Loaded BuildSpreadShell(const Parsed& p)
+	static SecDef BuildSpreadShell(const Parsed& p)
 	{
-		Loaded loaded;
-		FillLoadedIds(loaded, p);
-		loaded.LongLegSecurityID = p.Legs[0].Side == 1 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
-		loaded.ShortLegSecurityID = p.Legs[0].Side == 2 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
+		SecDef secDef;
+		FillLoadedIds(secDef, p);
+		secDef.LongLegSecurityID = p.Legs[0].Side == 1 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
+		secDef.ShortLegSecurityID = p.Legs[0].Side == 2 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
 
-		Data::SpreadHeader& spread = loaded.Header.AsSpread();
+		Data::SpreadHeader& spread = secDef.InstrumentHeader128.AsSpread();
 		FillCommon(spread.InstrumentHeader, p, Data::InstrumentType::Spread);
 		spread.Multiplier = p.Multiplier;
 		spread.LongInstrumentId = -1;   // resolved to an allocated instrument later
 		spread.ShortInstrumentId = -1;
 		spread.LongExpiryType = Data::ExpiryType::Month;
 		spread.ShortExpiryType = Data::ExpiryType::Month;
-		return loaded;
+		return secDef;
 	}
 
 	// Add a built instrument and index it by SecurityID and symbol.
-	void AddInstrument(Loaded loaded, const std::string& symbol)
+	void AddInstrument(SecDef secDef, const std::string& symbol)
 	{
-		const int32_t securityId = loaded.SecurityID;
+		const int32_t securityId = secDef.SecurityID();
 		const size_t index = _instruments.size();
-		if (loaded.Header.Base.InstrumentType == Data::InstrumentType::Future) ++_futureCount;
+		if (secDef.InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Future) ++_futureCount;
 		else ++_spreadCount;
-		_instruments.push_back(std::move(loaded));
+		_instruments.push_back(std::move(secDef));
 		_bySecurityId.emplace(securityId, index);
 		if (!symbol.empty())
 			_bySymbol.emplace(symbol, securityId);
 	}
 
 	// Fill a spread's leg expiries from the already-loaded leg futures, then add it; dropped if either leg is missing.
-	void ResolveAndAddSpread(Loaded& spread)
+	void ResolveAndAddSpread(SecDef& spread)
 	{
-		const Loaded* longLeg = FindBySecurityId(spread.LongLegSecurityID);
-		const Loaded* shortLeg = FindBySecurityId(spread.ShortLegSecurityID);
+		const SecDef* longLeg = GetBySecurityId(spread.LongLegSecurityID);
+		const SecDef* shortLeg = GetBySecurityId(spread.ShortLegSecurityID);
 		if (longLeg == nullptr || shortLeg == nullptr)
 			return;
 
-		Data::SpreadHeader& header = spread.Header.AsSpread();
-		header.LongExpiryDate = longLeg->Header.AsFuture().ExpiryDate;
-		header.ShortExpiryDate = shortLeg->Header.AsFuture().ExpiryDate;
-		header.LongExpiryType = longLeg->Header.AsFuture().ExpiryType;
-		header.ShortExpiryType = shortLeg->Header.AsFuture().ExpiryType;
+		Data::SpreadHeader& header = spread.InstrumentHeader128.AsSpread();
+		header.LongExpiryDate = longLeg->InstrumentHeader128.AsFuture().ExpiryDate;
+		header.ShortExpiryDate = shortLeg->InstrumentHeader128.AsFuture().ExpiryDate;
+		header.LongExpiryType = longLeg->InstrumentHeader128.AsFuture().ExpiryType;
+		header.ShortExpiryType = shortLeg->InstrumentHeader128.AsFuture().ExpiryType;
 		AddInstrument(std::move(spread), "");   // spread symbols carry punctuation; look up by SecurityID
 	}
 

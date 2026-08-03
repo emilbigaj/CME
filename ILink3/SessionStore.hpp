@@ -50,9 +50,9 @@ public:
 	SessionStore& operator=(const SessionStore&) = delete;
 
 	// The conventional directory for an environment's session files.
-	static std::filesystem::path Directory(const std::filesystem::path& root, ILink3::Environment environment)
+	static std::filesystem::path GetDirectoryPath(ILink3::Environment environment)
 	{
-		return root / "CME" / std::string(magic_enum::enum_name(environment)) / "Session";
+		return GetEnvironmentDirectoryPath(environment) / "Session";
 	}
 
 	// Map the segment's state file, creating it (zeroed, = fresh) when absent.

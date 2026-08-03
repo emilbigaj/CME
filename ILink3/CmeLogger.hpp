@@ -73,6 +73,7 @@ public:
 	CmeLogger& operator=(const CmeLogger&) = delete;
 
 	int32_t MarketSegmentId() const { return _marketSegmentId; }
+	const std::filesystem::path& GetDirectoryPath() const { return _directory; }
 	uint64_t DroppedCount() const { return _droppedCount.load(std::memory_order_relaxed); }
 
 	// Fast side (session thread): record one raw framed message; never blocks — a full queue drops and counts it.
@@ -255,17 +256,11 @@ public:
 	CmeLoggerManager(const CmeLoggerManager&) = delete;
 	CmeLoggerManager& operator=(const CmeLoggerManager&) = delete;
 
-	// Standard log directory for one connection; the environment name comes from the enum via magic_enum, so no table to keep in sync.
-	static std::filesystem::path LogDirectory(const std::filesystem::path& root, ILink3::Environment environment, int32_t marketSegmentId)
+	// Create and register a logger for one connection, keyed by its directory; throws on a duplicate, since two loggers would interleave the same file. The directory is derived here rather than passed in — it hangs off the one root every durable path shares, and the environment name comes from the enum via magic_enum, so there is no table to keep in sync.
+	CmeLogger& NewLogger(ILink3::Environment environment, int32_t marketSegmentId)
 	{
-		return root / "CME"
-			/ std::string(magic_enum::enum_name(environment))
-			/ "Logs" / ("MSGW_" + std::to_string(marketSegmentId));
-	}
+		const std::filesystem::path directory = GetEnvironmentDirectoryPath(environment) / "Logs" / ("MSGW_" + std::to_string(marketSegmentId));
 
-	// Create and register a logger for one connection, keyed by directory; throws on a duplicate, since two loggers would interleave the same file.
-	CmeLogger& NewLogger(const std::filesystem::path& directory, int32_t marketSegmentId)
-	{
 		std::lock_guard<std::mutex> lock(_loggersLock);
 		const std::string key = directory.string();
 		if (_loggers.contains(key))

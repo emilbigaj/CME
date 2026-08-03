@@ -174,7 +174,6 @@ public:
 						++UpdateDrift;   // new size only on the wire; the level clamp repairs it
 						break;
 				}
-				MarkChanged(order);
 			}
 			// Estimator slots take their movement from trades and level totals at event end.
 		}
@@ -239,10 +238,10 @@ private:
 	void PreArm(const Command& command)
 	{
 		// Step 1: A replace re-arms in place; otherwise claim a free slot.
-		OwnOrder* order = Find(command.ClientOrderId);
+		OwnOrder* order = Get(command.ClientOrderId);
 		if (order == nullptr)
 		{
-			order = FindFree();
+			order = GetFree();
 			if (order == nullptr)
 				return;
 			++_activeCount;
@@ -263,14 +262,18 @@ private:
 	// The acknowledgment named our exchange order id: reconcile the log and publish the seed.
 	void Arm(const Command& command)
 	{
-		OwnOrder* orderPointer = Find(command.ClientOrderId);
+		OwnOrder* orderPointer = Get(command.ClientOrderId);
 		if (orderPointer == nullptr)
 			return;
 		OwnOrder& order = *orderPointer;
+
+		// Step 1: Converge, don't reset — every state publish re-arms (a partial fill included), and reseeding an armed slot would throw away the accumulated position.
+		if (order.State == SlotState::Armed && order.ExchangeOrderID == command.ExchangeOrderID)
+			return;
 		order.ExchangeOrderID = command.ExchangeOrderID;
 		order.State = SlotState::Armed;
 
-		// Step 1: Find our own arrival in the log — before it, changes moved the level we joined behind; after it, only events ahead of our priority move us.
+		// Step 2: Find our own arrival in the log — before it, changes moved the level we joined behind; after it, only events ahead of our priority move us.
 		int32_t ourArrival = -1;
 		for (int32_t i = 0; i < order.LogCount; ++i)
 		{
@@ -283,7 +286,7 @@ private:
 
 		if (ourArrival >= 0 && !order.LogOverflow)
 		{
-			// Step 2: Exact: anchor at the level as it stood when we joined, then replay.
+			// Step 3: Exact: anchor at the level as it stood when we joined, then replay.
 			order.Priority = order.Log[ourArrival].Priority;
 			order.Exact = true;
 			order.Seeded = true;
@@ -303,7 +306,7 @@ private:
 		}
 		else
 		{
-			// Step 3: Estimator: no order detail named us — inside the window, the level less ourselves; below it, unknown until it becomes visible.
+			// Step 4: Estimator: no order detail named us — inside the window, the level less ourselves; below it, unknown until it becomes visible.
 			++EstimatorSeeds;
 			if (order.LogOverflow) ++LogOverflows;
 			const int32_t level = ReadLevelQuantity(order.InstrumentId, order.IsBid != 0, order.Ticks);
@@ -322,7 +325,7 @@ private:
 	// A partial fill changed our remaining size (position among the others is unaffected).
 	void OwnQuantity(const Command& command)
 	{
-		OwnOrder* order = Find(command.ClientOrderId);
+		OwnOrder* order = Get(command.ClientOrderId);
 		if (order != nullptr)
 			order->OwnQuantity = command.Quantity;
 	}
@@ -330,7 +333,7 @@ private:
 	// The order is done: free its slot.
 	void Disarm(const Command& command)
 	{
-		OwnOrder* order = Find(command.ClientOrderId);
+		OwnOrder* order = Get(command.ClientOrderId);
 		if (order != nullptr)
 		{
 			order->State = SlotState::Free;
@@ -341,7 +344,7 @@ private:
 
 	// ---- helpers ----
 
-	OwnOrder* Find(uint64_t clientOrderId)
+	OwnOrder* Get(uint64_t clientOrderId)
 	{
 		for (OwnOrder& order : _orders)
 			if (order.State != SlotState::Free && order.ClientOrderId == clientOrderId)
@@ -349,7 +352,7 @@ private:
 		return nullptr;
 	}
 
-	OwnOrder* FindFree()
+	OwnOrder* GetFree()
 	{
 		for (OwnOrder& order : _orders)
 			if (order.State == SlotState::Free)
@@ -385,11 +388,6 @@ private:
 			return 0;
 		const int32_t most = levelQuantity > 0 ? levelQuantity : queueAhead;
 		return queueAhead < most ? queueAhead : most;
-	}
-
-	void MarkChanged(OwnOrder& order)
-	{
-		order.Touched = true;
 	}
 
 	// Publish only when the number the strategy sees actually moved.
