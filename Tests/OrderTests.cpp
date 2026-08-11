@@ -41,10 +41,13 @@ int main(int argc, char** argv)
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
 		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
-		// A resting buy a few ticks below the prior-settle anchor: inside CME's tight dynamic price band, but below the market so it rests rather than fills.
-		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
+		// A resting buy just above the daily low limit. Anchoring near prior settle breaks whenever the
+		// market has moved since the file was written: CME's dynamic band hugs the LAST trade, and a buy
+		// above last-plus-delta rejects (2179). The dynamic high band can never sit below the daily low
+		// limit, so low-limit-plus-a-few-ticks is inside every band and deep enough that it never fills.
+		const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
-		const double priceDisplay = (std::floor(anchor / tickSize) - 4.0) * tickSize;
+		const double priceDisplay = (std::floor(anchor / tickSize) + 4.0) * tickSize;
 		// The wire carries the Globex price (conventional / DisplayFactor) as a PRICE9 mantissa.
 		const int64_t globexPrice = std::llround(priceDisplay / instrument->DisplayFactor());
 		const int64_t priceMantissa = globexPrice * 1'000'000'000LL;

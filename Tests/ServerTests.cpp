@@ -56,6 +56,10 @@ int main(int argc, char** argv)
 	const bool leaveOrder = mode == "leave";
 	const bool dropConnection = mode == "drop";
 
+	// This drives the real venue, so it is a realtime server: the hub refuses to build a Simulation
+	// server against a live session, and Simulation is the default.
+	Provider::Clock::Mode = Provider::ClockMode::Realtime;
+
 	try
 	{
 		// Step 1: The pieces the server needs: settings and the instrument file. A logging server must
@@ -63,8 +67,6 @@ int main(int argc, char** argv)
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(argv[1]);
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argv[2]);
 		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(argv[3]);
-		const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath("CME");   // the hub a strategy connects to, in step 3
-
 		// Step 2: Start the CME server: the E-mini S&P segment on core group 2.
 		Server::CmeServerConfig serverConfig;
 		serverConfig.ServerName = "CME";
@@ -72,7 +74,11 @@ int main(int argc, char** argv)
 		Server::MarketSegmentAllocations marketSegments;
 		marketSegments.Segments = {Server::MarketSegmentAllocation{"S&P 500", /*MarketSegmentId*/ 64, /*ChannelIds*/ {310},
 			/*CoreGroupId*/ 2, /*ExecutionCore*/ 8, /*MarketDataCores*/ {9}}};
-		Server::CmeServer cme(std::make_unique<Provider::Server>(Server::MakeServerHeader(serverConfig, marketSegments, secdef)),
+		// The header names the hub, environment suffix and all; the strategy side in step 3 connects to
+		// that same name rather than rebuilding it, so the two can never drift apart.
+		const Provider::ServerHeader serverHeader = Server::MakeServerHeader(serverConfig, marketSegments, secdef);
+		const std::filesystem::path serverDirectory = serverHeader.ServerName.ToString();
+		Server::CmeServer cme(std::make_unique<Provider::Server>(serverHeader),
 			serverConfig, marketSegments, config, secdef, channels);
 		const SecDef::SecDef* loaded = secdef.GetBySecurityId(securityId);
 		if (loaded == nullptr)
@@ -90,12 +96,10 @@ int main(int argc, char** argv)
 		const std::vector<int32_t> channelLengths = Socket::SocketChannel::BuildChannelLengths(coreGroupIds);
 		const std::string clientName = Provider::ClientContext::GetDirectoryPath("CmeSeamTest").string();
 		Socket::ClientSocket socket(clientName, serverDirectory.string(), channelLengths, channelLengths);
-		socket.Connect();
-		std::span<const uint8_t> message;
-		if (!ReadOne(socket, Socket::SocketChannel::Admin, message, 5))
-			throw std::runtime_error("no client-allocation reply");
-		const int32_t clientId = reinterpret_cast<const Provider::AllocateClient*>(message.data())->ClientId;
+		// The handshake itself carries the id back — no admin echo follows, exactly as Provider::Client reads it.
+		const int32_t clientId = socket.Connect();
 		std::cout << "Connected as client " << clientId << "." << std::endl;
+		std::span<const uint8_t> message;
 
 		// Step 4: Allocate the instrument and receive its compact instrument id.
 		Provider::AllocateInstrument allocate{};
@@ -122,7 +126,7 @@ int main(int argc, char** argv)
 		// Step 5: Wait for the live book, then rest one tick below the best bid — genuine quantity ahead, low fill chance.
 		const SecDef::SecDef& instrument = *secdef.GetBySecurityId(securityId);
 		const double tickSize = instrument.InstrumentHeader128.AsInstrumentHeader().TickSize;
-		Socket::SharedArray<Data::MarketByPrice64> books(serverDirectory.string() + "MarketsByPrice", 64, Tools::Access::Read);
+		Socket::SharedArray<Data::MarketByPrice64> books((serverDirectory / "MarketsByPrice").string(), 64, Tools::Access::Read);
 		Data::MarketByPrice64 book{};
 		const int64_t bookWait = Tools::Timestamp::UtcNow().NanosSinceEpoch;
 		while (book.Bids.Count() == 0)
@@ -137,7 +141,7 @@ int main(int argc, char** argv)
 		          << ", joining " << ticks * tickSize << " (level quantity " << book.Bids.GetQuantity(ticks) << ")." << std::endl;
 
 		const int32_t ordersCapacity = 	Provider::ServerHeader{}.OrdersPerClient * 64;
-		Socket::SharedArray<Execution::OrderTarget> orderTargets(serverDirectory.string() + "OrderTargets", ordersCapacity, Tools::Access::Write, false);
+		Socket::SharedArray<Execution::OrderTarget> orderTargets((serverDirectory / "OrderTargets").string(), ordersCapacity, Tools::Access::Write, false);
 
 		Tools::Bitset64 isOrderActive;
 		Execution::OrderTarget orderTarget{};

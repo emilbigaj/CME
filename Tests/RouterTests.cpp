@@ -42,10 +42,12 @@ int main(int argc, char** argv)
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
 		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
-		const double anchor = instrument->ReferencePrice > 0.0 ? instrument->ReferencePrice
+		// Anchor at the daily low limit, not prior settle — CME's dynamic band hugs the last trade, so a
+		// settle-anchored buy rejects (2179) whenever the market has fallen since the file was written.
+		const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice
 			: (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
-		// The server thinks in ticks: a resting buy four ticks below the settle anchor.
-		const int32_t ticks = static_cast<int32_t>(std::floor(anchor / tickSize)) - 4;
+		// The server thinks in ticks: a resting buy four ticks above the daily low limit.
+		const int32_t ticks = static_cast<int32_t>(std::floor(anchor / tickSize)) + 4;
 
 		// Step 2: Load settings, start the logger, build the gateway.
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(configPath);
@@ -53,6 +55,22 @@ int main(int argc, char** argv)
 		ILink3::CmeLogger& logger = loggerManager.NewLogger(
 			config.Environment, marketSegmentId);
 		loggerManager.Start();
+
+		// Register the parties on the Service Gateway, exactly as the server does at start-up — NR
+		// refuses the on-demand definition outright (BusinessReject 122 on the CX, then 100 on the
+		// order), so an unregistered session cannot trade at all.
+		uint64_t partyDetailsListId = 0;
+		if (config.ServiceGatewayMarketSegmentID != 0)
+		{
+			ILink3::CmeLogger& serviceLogger = loggerManager.NewLogger(
+				config.Environment, config.ServiceGatewayMarketSegmentID);
+			ILink3::MarketSegmentGateway serviceGateway(config, config.ServiceGatewayMarketSegmentID, &serviceLogger);
+			serviceGateway.Connect();
+			if (serviceGateway.Logon() && serviceGateway.RegisterPartyDetails())
+				partyDetailsListId = serviceGateway.PartyDetailsListId();
+			serviceGateway.Disconnect();
+		}
+
 		ILink3::MarketSegmentGateway gateway(config, marketSegmentId, &logger);
 
 		// Step 3: Build the router for this instrument and print whatever it publishes.
@@ -81,7 +99,7 @@ int main(int argc, char** argv)
 			router.OnBusinessMessage(message);
 		};
 
-		// Step 5: Log in.
+		// Step 5: Log in, referencing the registered parties on every order.
 		gateway.Connect();
 		if (!gateway.Logon())
 		{
@@ -89,6 +107,7 @@ int main(int argc, char** argv)
 			loggerManager.Stop();
 			return 1;
 		}
+		gateway.SetPartyDetailsListId(partyDetailsListId);
 
 		// Step 6: Hand the router a create intent (buy 1 lot at the resting tick).
 		Execution::OrderTarget orderTarget{};

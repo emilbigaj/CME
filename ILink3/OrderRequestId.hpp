@@ -23,11 +23,15 @@ struct OrderRequestId
 	uint64_t OrderRequestID = 0;   // the raw wire value (tag 2422)
 
 private:
-	// Layout (low -> high): instrumentId | generation. Generation takes the top bits, so raw order == allocation order.
+	// Layout (low -> high): instrumentId | generation, and the top bit stays clear: CME refuses an
+	// OrderRequestID at or above 2^63 as out of range for the tag (BusinessReject 100, RefTagID 2422,
+	// seen live on NewRelease), so generation gets 63 - InstrumentBits bits, not the rest of the word.
+	// The clock-seeded generation (epoch microseconds) crossed into that top bit in 2023; masking here
+	// keeps any seed legal rather than trusting every caller to know the venue's limit.
 	static constexpr int32_t s_instrumentShift = 0;
 	static constexpr int32_t s_generationShift = Execution::OrderIdAllocator::InstrumentBits;
 	static constexpr uint64_t s_instrumentMask = (1ULL << Execution::OrderIdAllocator::InstrumentBits) - 1ULL;
-	static constexpr uint64_t s_generationMask = (1ULL << (64 - Execution::OrderIdAllocator::InstrumentBits)) - 1ULL;
+	static constexpr uint64_t s_generationMask = (1ULL << (63 - Execution::OrderIdAllocator::InstrumentBits)) - 1ULL;
 
 public:
 	OrderRequestId() = default;
