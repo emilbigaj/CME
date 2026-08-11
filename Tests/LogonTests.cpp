@@ -112,8 +112,8 @@ int main(int argc, char** argv)
 		ILink3::FramedMessage message{};
 
 		// Step 9: Negotiate. Reuse this session id for the Establish that follows.
-		const uint64_t uuid = ILink3::MakeUuid();
-		sendMessage(ILink3::EncodeNegotiate(config, uuid, ILink3::RequestTimestampNow(), sendBuffer), "Negotiate(500)");
+		const uint64_t uuid = ILink3::NewUuid();
+		sendMessage(ILink3::EncodeNegotiate(config, uuid, ILink3::RequestTimestampUtcNow(), sendBuffer), "Negotiate(500)");
 		if (receiveMessage(message))
 		{
 			if (message.TemplateId == ILink3::NegotiationResponse::TemplateId)
@@ -122,7 +122,7 @@ int main(int argc, char** argv)
 				          << message.As<ILink3::NegotiationResponse>()->ToString() << "\n\n";
 
 				// Step 10: Establish, starting the outbound sequence at 1 (fresh session).
-				sendMessage(ILink3::EncodeEstablish(config, uuid, ILink3::RequestTimestampNow(), 1, sendBuffer), "Establish(503)");
+				sendMessage(ILink3::EncodeEstablish(config, uuid, ILink3::RequestTimestampUtcNow(), 1, sendBuffer), "Establish(503)");
 				if (receiveMessage(message))
 				{
 					std::cout << "Received template " << message.TemplateId << ":\n";

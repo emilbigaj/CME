@@ -109,13 +109,14 @@ public:
 		::fcntl(_fd, F_SETFL, flags);
 	}
 
-	// Change the receive time limit: logon uses a generous one (a reply is expected); a serving loop shortens it so a quiet connection hands control back almost immediately.
-	void SetReceiveTimeout(int milliseconds)
+	// Hand the connection to a serving loop: from here Recv takes what has arrived and returns at once. The
+	// generous time limit Connect set is for the logon reply, which is worth waiting for; once orders are
+	// flowing the thread that polls this connection also drains order targets, and must never wait on either.
+	void SetNonBlocking()
 	{
-		timeval timeout{};
-		timeout.tv_sec = milliseconds / 1000;
-		timeout.tv_usec = (milliseconds % 1000) * 1000;
-		::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		const int flags = ::fcntl(_fd, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(_fd, F_SETFL, flags | O_NONBLOCK) != 0)
+			throw std::runtime_error(std::string("TcpConnection: cannot set non-blocking: ") + std::strerror(errno));
 	}
 
 	// Send the whole buffer, looping until every byte is accepted; throws on error or timeout.
@@ -128,10 +129,10 @@ public:
 			// Step 2: Send the remaining slice; the no-signal flag makes a dead connection report an error instead of killing the process.
 			ssize_t n = ::send(_fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
 
-			// Step 3: On failure retry if merely interrupted; otherwise throw — a half-written message means the caller must tear the session down.
+			// Step 3: On failure retry if merely interrupted, or if the send queue is momentarily full — non-blocking means we spin the last few bytes out rather than sleep on them. Anything else throws: a half-written message means the caller must tear the session down.
 			if (n <= 0)
 			{
-				if (n < 0 && errno == EINTR)
+				if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
 					continue;
 				throw std::runtime_error(std::string("TcpConnection: send() failed: ") + std::strerror(errno));
 			}

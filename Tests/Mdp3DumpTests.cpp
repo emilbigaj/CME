@@ -1,11 +1,11 @@
 // Live decode of one market-data feed: joins it, walks every datagram's messages, prints the
-// first few in full (JSON, repeating groups included), then tallies the rest. The summary shows
+// first few in full (JSON, repeating channels included), then tallies the rest. The summary shows
 // which message kinds the channel publishes and whether the packet sequence ran gap-free — the
 // two facts the book builder needs to trust the walker.
 //
 //   Mdp3Dump <config.xml> [channelId=310] [feed=IA] [interfaceIp=10.210.19.34] [seconds=10]
 
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "PacketWalker.hpp"
 #include "UdpReceiver.hpp"
 #include "Mdp3Sbe.hpp"
@@ -32,14 +32,14 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: Find the requested feed of the channel.
-		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
-		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
+		Mdp3::MDP3Configs config = Mdp3::MDP3Configs::Load(argv[1]);
+		const Mdp3::MDP3ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::ConnectionConfig* feed = channel->Get(feedPick.substr(0, feedPick.size() - 1), feedPick.back());
+		const Mdp3::MDP3Config* feed = channel->Get(feedPick.substr(0, feedPick.size() - 1), std::string(1, feedPick.back()));
 		if (feed == nullptr || !feed->IsUdp())
 		{
 			std::cerr << "feed " << feedPick << " not on channel " << channelId << ".\n";

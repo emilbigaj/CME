@@ -4,13 +4,14 @@
 // It presents the exact surface of UdpReceiver (Join / Recv / Close), so the packet walker
 // and book builder run on either without change: Recv hands back one datagram's UDP payload.
 //
-// Two layers cooperate: a plain kernel socket holds the group membership — what makes the
+// Two layers cooperate: a plain kernel socket holds the multicast-group membership — what makes the
 // network deliver the group to this port — but is never read; the adapter filter steers every
 // matching packet straight into this receiver's own user-space buffer ring, never up the kernel
 // stack. Receiving is a poll of the adapter's event queue: no system call, no copy until the
 // payload is handed to the caller.
 
-#include "UdpReceiver.hpp"   // the kernel-level group membership
+#include "Timestamp.hpp"
+#include "UdpReceiver.hpp"   // the kernel-level multicast-group membership
 
 #include <etherfabric/base.h>
 #include <etherfabric/ef_vi.h>
@@ -69,15 +70,13 @@ public:
 	uint64_t Unparsed = 0;
 
 	// The adapter's arrival stamp for the packet Recv just returned (0 when it cannot stamp); still precise as relative times when the clock is not disciplined to absolute.
-	int64_t LastNicTimestampNanos = 0;
+	Tools::Timestamp LastNicTimestamp;
 
-	// Join a multicast group on the interface with the given address; the time limit is accepted only for surface-compatibility (receiving never blocks).
-	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp, int recvTimeoutMilliseconds = 100)
+	// Join a multicast group on the interface with the given address; receiving never blocks.
+	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp)
 	{
-		(void)recvTimeoutMilliseconds;
-
-		// Step 1: The kernel joins the group; the membership is the delivery driver.
-		_membership.Join(groupIp, port, interfaceIp, 1);
+		// Step 1: The kernel joins the channel; the membership is the delivery driver.
+		_membership.Join(groupIp, port, interfaceIp);
 
 		// Step 2: Open the adapter and claim a virtual interface on the named port.
 		const std::string interfaceName = InterfaceNameFor(interfaceIp);
@@ -113,7 +112,7 @@ public:
 			ef_vi_receive_init(&_virtualInterface, ef_memreg_dma_addr(&_memoryRegion, static_cast<size_t>(index) * BufferBytes), static_cast<ef_request_id>(index));
 		ef_vi_receive_push(&_virtualInterface);
 
-		// Step 4: Steer the group's datagrams into this receiver instead of the kernel.
+		// Step 4: Steer the channel's datagrams into this receiver instead of the kernel.
 		ef_filter_spec filter;
 		ef_filter_spec_init(&filter, EF_FILTER_FLAG_NONE);
 		rc = ef_filter_spec_set_ip4_local(&filter, IPPROTO_UDP, ::inet_addr(groupIp.c_str()), htons(port));
@@ -141,19 +140,19 @@ public:
 		else
 		{
 			payloadBytes = CopyPayload(start + _prefixLength, buffer);
-			LastNicTimestampNanos = 0;
+			LastNicTimestamp = Tools::Timestamp{};
 			if (_timestamps && payloadBytes > 0)
 			{
 				ef_precisetime stamp{};
 				if (ef_vi_receive_get_precise_timestamp(&_virtualInterface, start, &stamp) == 0)
-					LastNicTimestampNanos = stamp.tv_sec * 1'000'000'000LL + stamp.tv_nsec;
+					LastNicTimestamp = Tools::Timestamp(stamp.tv_sec * 1'000'000'000LL + stamp.tv_nsec);
 			}
 		}
 		Repost(packet.BufferId);
 		return payloadBytes;
 	}
 
-	// Leave the adapter and the group; safe to call more than once.
+	// Leave the adapter and the channel; safe to call more than once.
 	void Close()
 	{
 		if (_open)

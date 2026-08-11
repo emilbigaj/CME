@@ -16,6 +16,7 @@
 #include "String.hpp"       // Tools::String8
 #include "Timestamp.hpp"    // Tools::Timestamp
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -49,6 +50,12 @@ struct SecDef
 	int32_t SecurityID() const { return InstrumentHeader128.AsInstrumentHeader().ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
 	double TickSize() const { return InstrumentHeader128.AsInstrumentHeader().TickSize; }                  // conventional (display) tick
 	double DisplayFactor() const { return InstrumentHeader128.AsInstrumentHeader().DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
+
+	// The expiry this instrument is filed under: a future's own, a spread's near (long) leg.
+	Tools::Timestamp Expiry() const
+	{
+		return InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Spread ? InstrumentHeader128.AsSpread().LongExpiryDate : InstrumentHeader128.AsFuture().ExpiryDate;
+	}
 };
 
 class SecDefFile
@@ -88,7 +95,33 @@ public:
 		for (SecDef& spread : pendingSpreads)
 			file.ResolveAndAddSpread(spread);
 
+		// Step 4: Put the universe in catalog order. CME files by SecurityID alone, which is the order it
+		// happened to list contracts in over the years, so a product's months arrive scattered through a
+		// million lines. This is the one moment the whole universe is in hand, and the order fixed here is
+		// the order the catalog carries: instrument header ids come from walking this vector.
+		std::sort(file._instruments.begin(), file._instruments.end(), IsBefore);
+
+		// Step 5: The SecurityID index holds positions, so rebuild it now the positions are final.
+		file._bySecurityId.clear();
+		for (size_t index = 0; index < file._instruments.size(); ++index)
+			file._bySecurityId[file._instruments[index].SecurityID()] = index;
+
 		return file;
+	}
+
+	// Catalog order: exchange, then product root, then expiry, with the exchange's own id settling ties
+	// so the order is total and one file always yields one catalog.
+	static bool IsBefore(const SecDef& left, const SecDef& right)
+	{
+		const Data::InstrumentHeader& leftHeader = left.InstrumentHeader128.AsInstrumentHeader();
+		const Data::InstrumentHeader& rightHeader = right.InstrumentHeader128.AsInstrumentHeader();
+		if (leftHeader.Exchange != rightHeader.Exchange)
+			return leftHeader.Exchange < rightHeader.Exchange;
+		if (leftHeader.Root != rightHeader.Root)
+			return leftHeader.Root < rightHeader.Root;
+		if (left.Expiry() != right.Expiry())
+			return left.Expiry() < right.Expiry();
+		return left.SecurityID() < right.SecurityID();
 	}
 
 	const std::vector<SecDef>& Instruments() const { return _instruments; }
@@ -235,7 +268,7 @@ private:
 	{
 		header.Header = Data::Header<Data::InstrumentType>(Data::InstrumentType::Instrument);
 		header.InstrumentType = type;
-		header.CoreGroupId = 0;                 // assigned per server segment map at commit time
+		header.CoreGroupId = 255;                 // assigned per server segment map at commit time
 		header.Exchange = Tools::String8(p.Exchange);
 		header.Root = Tools::String8(p.Root);
 		header.ExchangeInstrumentId = p.SecurityID;   // CME tag 48 — the exchange SecurityID

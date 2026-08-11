@@ -81,11 +81,11 @@ public:
 		}
 
 		// Step 4: Drive the stack until the handshake concludes, within the time limit.
-		const int64_t deadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + static_cast<int64_t>(connectTimeoutMs) * 1'000'000LL;
+		const Tools::Timestamp deadline = Tools::Timestamp::UtcNow() + Tools::Duration::FromMilliseconds(static_cast<int64_t>(connectTimeoutMs));
 		while (zft_state(_zocket) == TCP_SYN_SENT)
 		{
 			zf_reactor_perform(_stack);
-			if (Tools::Timestamp::UtcNow().NanosSinceEpoch >= deadline)
+			if (Tools::Timestamp::UtcNow() >= deadline)
 			{
 				Close();
 				throw std::runtime_error("ZfConnection: connect(" + ip + ":" + std::to_string(port) + ") timed out");
@@ -99,8 +99,8 @@ public:
 		}
 	}
 
-	// Change the receive time limit on the open connection.
-	void SetReceiveTimeout(int milliseconds) { _recvTimeoutMs = milliseconds; }
+	// Hand the connection to a serving loop: from here Recv drives the reactor once and returns what that pass yielded, never waiting.
+	void SetNonBlocking() { _recvTimeoutMs = 0; }
 
 	// Send the whole buffer; throws on error. A full send queue is drained by servicing the stack and retrying until the bytes are accepted.
 	void SendAll(std::span<const uint8_t> data)
@@ -135,7 +135,7 @@ public:
 			throw std::runtime_error("ZfConnection: recv on a closed connection");
 
 		// Step 1: Service the stack and take whatever is there; repeat until the limit.
-		const int64_t deadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + static_cast<int64_t>(_recvTimeoutMs) * 1'000'000LL;
+		const Tools::Timestamp deadline = Tools::Timestamp::UtcNow() + Tools::Duration::FromMilliseconds(static_cast<int64_t>(_recvTimeoutMs));
 		for (;;)
 		{
 			zf_reactor_perform(_stack);
@@ -147,7 +147,7 @@ public:
 				return 0;   // peer closed
 			if (n != -EAGAIN)
 				throw std::runtime_error(std::string("ZfConnection: recv failed: ") + std::strerror(-n));
-			if (Tools::Timestamp::UtcNow().NanosSinceEpoch >= deadline)
+			if (Tools::Timestamp::UtcNow() >= deadline)
 				return -1;
 		}
 	}

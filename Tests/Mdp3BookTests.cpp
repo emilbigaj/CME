@@ -6,7 +6,7 @@
 //   Mdp3Book <config.xml> <secdef.dat> <securityId> [interfaceIp=10.210.19.34] [seconds=20]
 
 #include "BookBuilder.hpp"
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "UdpReceiver.hpp"
 #include "SecDefFile.hpp"
 #include "MarketByPrice.hpp"   // Data::MarketByPrice64 (the server-side book)
@@ -43,19 +43,19 @@ int main(int argc, char** argv)
 		          << ", tick " << tickSize << "\n";
 
 		// Step 2: Join the channel's incremental feed.
-		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
-		const Mdp3::ChannelConfig* channel = config.GetChannel(instrument->Channel);
+		Mdp3::MDP3Configs config = Mdp3::MDP3Configs::Load(argv[1]);
+		const Mdp3::MDP3ChannelConfig* channel = config.GetChannel(instrument->Channel);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << instrument->Channel << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::ConnectionConfig* feed = channel->Get("I", 'A');
+		const Mdp3::MDP3Config* feed = channel->Get("I", "A");
 		Mdp3::UdpReceiver receiver;
 		receiver.Join(feed->Ip, feed->Port, interfaceIp);
-		const Mdp3::ConnectionConfig* snapshotFeed = channel->Get("S", 'A');
+		const Mdp3::MDP3Config* snapshotFeed = channel->Get("S", "A");
 		Mdp3::UdpReceiver snapshotReceiver;
-		snapshotReceiver.Join(snapshotFeed->Ip, snapshotFeed->Port, interfaceIp, /*recvTimeoutMilliseconds*/ 1);
+		snapshotReceiver.Join(snapshotFeed->Ip, snapshotFeed->Port, interfaceIp);
 		std::cout << "Joined " << feed->Id << " and " << snapshotFeed->Id << " on "
 		          << interfaceIp << "; listening " << seconds << "s...\n\n";
 

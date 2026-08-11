@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -43,7 +44,7 @@ public:
 	bool IsOpen() const { return _fd >= 0; }
 
 	// Join `groupIp:port` on the interface that owns `interfaceIp`; throws on any failure.
-	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp, int recvTimeoutMilliseconds = 100)
+	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp)
 	{
 		// Step 1: Drop any subscription already held.
 		Close();
@@ -57,11 +58,16 @@ public:
 		int one = 1;
 		::setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-		// Step 4: Put a time limit on blocking receives so a quiet feed hands control back.
-		timeval timeout{};
-		timeout.tv_sec = recvTimeoutMilliseconds / 1000;
-		timeout.tv_usec = (recvTimeoutMilliseconds % 1000) * 1000;
-		::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		// Step 4: Never block. A receive returns whatever has already arrived and hands control straight
+		// back, so the thread driving this feed stays free to serve the others it owns and to apply the
+		// order-lifecycle commands queued for it. A blocking receive would hold all of that hostage to
+		// one quiet feed for the length of its timeout.
+		const int flags = ::fcntl(_fd, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(_fd, F_SETFL, flags | O_NONBLOCK) != 0)
+		{
+			Close();
+			throw std::runtime_error(std::string("UdpReceiver: could not make the socket non-blocking: ") + std::strerror(errno));
+		}
 
 		// Step 5: Bind to the group address and port so this socket sees only this group's datagrams.
 		sockaddr_in bindAddress{};
@@ -101,7 +107,7 @@ public:
 		// Step 1: One receive — a datagram arrives whole or not at all.
 		ssize_t n = ::recv(_fd, buffer.data(), buffer.size(), 0);
 
-		// Step 2: A timeout becomes a soft -1 so the caller can poll on.
+		// Step 2: Nothing waiting becomes a soft -1 so the caller can poll on.
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 			return -1;
 

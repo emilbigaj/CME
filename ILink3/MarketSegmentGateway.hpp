@@ -48,10 +48,10 @@ template <typename Connection>
 class BasicMarketSegmentGateway
 {
 	// ---- fixed configuration (set once at construction) ----
-	ILink3Config _config;
-	MarketSegment _segment;
+	ILink3Config _ilink3Config;
+	MarketSegment _marketSegment;
 	bool _useSecondary;
-	CmeLogger* _logger;
+	CmeLogger* _cmeLogger;
 
 	// ---- connection + session state (owned by the single driving thread) ----
 	Connection _connection;
@@ -65,7 +65,7 @@ class BasicMarketSegmentGateway
 	uint32_t _recoverEnd = 0;           // one past the last missed number the recovery must cover
 	uint32_t _batchEnd = 0;             // one past the outstanding batch's last number; 0 = none out
 	uint32_t _reconnectAttempts = 0;    // alternates the primary/backup address across attempts
-	int64_t _nextReconnectNanos = 0;    // earliest the next attempt may run; CME refuses one while it tears the old session down
+	Tools::Timestamp _nextReconnect;    // earliest the next attempt may run; CME refuses one while it tears the old session down
 	uint64_t _orderRequestIdGeneration = 1;   // the generation of the next order-request id: monotonic, clock-seeded on logon, unique across every order and router on this session
 
 	// CME serves at most this many messages per retransmit request, one in flight; a bigger gap recovers as consecutive batches.
@@ -77,7 +77,7 @@ class BasicMarketSegmentGateway
 
 	// Discard a resumed session only after this many consecutive Establish rejections: the usual cause is CME still holding the dropped connection, and discarding early abandons the recovery replay queued on it.
 	static constexpr uint32_t DiscardSessionAfterRejects = 5;
-	int64_t _lastSendNanos = 0;         // when we last sent anything, for the keep-alive clock
+	Tools::Timestamp _lastSend;         // when we last sent anything, for the keep-alive clock
 	SessionStore _sessionStore;         // when open, the session id and counters survive restarts
 
 	// ---- buffers reused every message (no per-message allocation) ----
@@ -94,14 +94,14 @@ public:
 	std::function<void(const FramedMessage&)> BusinessMessage;
 
 	// Build a gateway for one market segment; a session directory makes it persistent (a restart resumes the same session), otherwise every logon starts fresh.
-	BasicMarketSegmentGateway(const ILink3Config& config, int32_t marketSegmentId, CmeLogger* logger, bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
-		: _config(config), _useSecondary(useSecondary), _logger(logger)
+	BasicMarketSegmentGateway(const ILink3Config& ilink3Config, int32_t marketSegmentId, CmeLogger* cmeLogger, bool useSecondary = false, const std::filesystem::path& sessionDirectory = {})
+		: _ilink3Config(ilink3Config), _useSecondary(useSecondary), _cmeLogger(cmeLogger)
 	{
 		// Step 1: Resolve the market segment; without it there is nothing to connect to.
-		const MarketSegment* segment = config.TryGetMarketSegment(marketSegmentId);
-		if (segment == nullptr)
+		const MarketSegment* marketSegment = ilink3Config.TryGetMarketSegment(marketSegmentId);
+		if (marketSegment == nullptr)
 			throw std::invalid_argument("MarketSegmentGateway: market segment " + std::to_string(marketSegmentId) + " not in config");
-		_segment = *segment;
+		_marketSegment = *marketSegment;
 
 		// Step 2: Map the persistent session state when asked for.
 		if (!sessionDirectory.empty())
@@ -114,21 +114,21 @@ public:
 	SessionState State() const { return _state; }
 
 	// The FIXP session is logged in — whether or not it has finished replaying missed messages. Session-layer traffic (keep-alives, retransmit requests, a polite Terminate) is valid here; strategy orders are not (they wait for Established).
-	bool SessionOpen() const { return _state == SessionState::Recovering || _state == SessionState::Established; }
-	int32_t MarketSegmentId() const { return _segment.MarketSegmentID; }
+	bool IsSessionOpen() const { return _state == SessionState::Recovering || _state == SessionState::Established; }
+	int32_t MarketSegmentId() const { return _marketSegment.MarketSegmentID; }
 	uint64_t Uuid() const { return _uuid; }
 
 	// Shorten the receive time limit once logged on, so a quiet connection never stalls a loop serving this gateway alongside other work.
-	void SetReceiveTimeout(int milliseconds) { _connection.SetReceiveTimeout(milliseconds); }
+	void SetNonBlocking() { _connection.SetNonBlocking(); }
 
 	// Open the network connection to this segment's gateway (primary or backup).
 	void Connect()
 	{
 		// Step 1: Pick the primary or backup address for this segment.
-		const std::string ip = _useSecondary ? _segment.SecondaryIPAddress : _segment.PrimaryIPAddress;
+		const std::string ip = _useSecondary ? _marketSegment.SecondaryIPAddress : _marketSegment.PrimaryIPAddress;
 
 		// Step 2: Connect with a short receive timeout, so Poll() returns promptly to service the keep-alive clock even when idle.
-		_connection.Connect(ip, _config.Port, /*recvTimeoutSeconds*/ 1);
+		_connection.Connect(ip, _ilink3Config.Port, /*recvTimeoutSeconds*/ 1);
 		_state = SessionState::Connected;
 	}
 
@@ -136,8 +136,8 @@ public:
 	bool Logon()
 	{
 		// Step 1: Adopt the session identity: the stored one if it belongs to this trading week, else a fresh one (both streams from 1). Party registration is per run.
-		const bool resuming = _sessionStore.IsOpen() && _sessionStore.SameWeek() && _sessionStore.State().Uuid != 0;
-		if (resuming)
+		const bool isResuming = _sessionStore.IsOpen() && _sessionStore.IsSameWeek() && _sessionStore.State().Uuid != 0;
+		if (isResuming)
 		{
 			_uuid = _sessionStore.State().Uuid;
 			_outboundSeqNo = _sessionStore.State().OutboundSeqNo;
@@ -147,14 +147,14 @@ public:
 		}
 		else
 		{
-			_uuid = MakeUuid();
+			_uuid = NewUuid();
 			_outboundSeqNo = 1;
 			_inboundSeqNo = 1;
 			if (_sessionStore.IsOpen())
 				_sessionStore.BeginWeek(_uuid);
 		}
 		_partyDetailsListId = 0;
-		_orderRequestIdGeneration = MakeUuid();   // clock-seeded: unique across restarts of the same session
+		_orderRequestIdGeneration = NewUuid();   // clock-seeded: unique across restarts of the same session
 		_replayBelowSeq = 0;
 		_recoverNextFrom = 0;
 		_recoverEnd = 0;
@@ -163,9 +163,9 @@ public:
 
 		// Step 2: Negotiate only once per session id: a resumed id CME already confirmed skips straight to Establish, and a reject on a resume (already negotiated) also carries on.
 		FramedMessage message{};
-		if (!resuming || _sessionStore.State().Negotiated == 0)
+		if (!isResuming || _sessionStore.State().Negotiated == 0)
 		{
-			SendFramed(EncodeNegotiate(_config, _uuid, RequestTimestampNow(), _sendBuffer));
+			SendFramed(EncodeNegotiate(_ilink3Config, _uuid, RequestTimestampUtcNow(), _sendBuffer));
 			if (!ReceiveMessage(message))
 				return false;
 			if (message.TemplateId == NegotiationResponse::TemplateId)
@@ -173,7 +173,7 @@ public:
 				if (_sessionStore.IsOpen())
 					_sessionStore.State().Negotiated = 1;
 			}
-			else if (resuming && message.TemplateId == NegotiationReject::TemplateId)
+			else if (isResuming && message.TemplateId == NegotiationReject::TemplateId)
 			{
 				std::cout << "Negotiate rejected for resumed session (likely already negotiated); trying Establish: "
 				          << message.As<NegotiationReject>()->ToString() << "\n";
@@ -186,14 +186,14 @@ public:
 		}
 
 		// Step 3: Send Establish carrying our next outbound number and require an EstablishmentAck; a rejected resume is retried on the SAME session and discarded only after a persistent run of rejections.
-		SendFramed(EncodeEstablish(_config, _uuid, RequestTimestampNow(), _outboundSeqNo, _sendBuffer));
+		SendFramed(EncodeEstablish(_ilink3Config, _uuid, RequestTimestampUtcNow(), _outboundSeqNo, _sendBuffer));
 		if (!ReceiveMessage(message))
 			return false;
 		if (message.TemplateId != EstablishmentAck::TemplateId)
 		{
 			std::cout << "Establish got " << ToObjectType(message.TemplateId) << ": "
 			          << ToJsonLine(message.TemplateId, message.Body) << "\n";
-			if (resuming && ++_establishRejects >= DiscardSessionAfterRejects)
+			if (isResuming && ++_establishRejects >= DiscardSessionAfterRejects)
 			{
 				std::cout << "Discarding the stored session after " << _establishRejects
 				          << " rejections and starting the week over.\n";
@@ -207,7 +207,7 @@ public:
 
 		// Step 4: On a resume, anything between our counter and the ack's next-outbound was published while away: enter Recovering — logged in but NOT yet ready for orders — and ask for it back batch by batch; only once the replay drains do we reach Established (the live counter jumps to the ack, replays keep their lower numbers). Nothing missed means we are caught up at once.
 		const EstablishmentAck* ack = message.As<EstablishmentAck>();
-		if (resuming && ack->NextSeqNo > _inboundSeqNo)
+		if (isResuming && ack->NextSeqNo > _inboundSeqNo)
 		{
 			std::cout << "Missed " << (ack->NextSeqNo - _inboundSeqNo) << " messages while away; recovering.\n";
 			_state = SessionState::Recovering;
@@ -235,12 +235,14 @@ public:
 	// Pull every order this session has working at CME — the kill switch. The exchange does the
 	// cancelling, so it reaches even an order we have lost track of, and the OrderMassActionReport
 	// answering it names each one that was pulled. False when the session is down, in which case
-	// cancel-on-disconnect has already done the same job. The request is session-wide rather than
-	// one instrument's, so its order-request id carries no instrument — but it comes from the same
-	// generator, so it can never collide with an order's.
-	bool CancelAllOrders()
+	// cancel-on-disconnect has already done the same job. The request is session-wide rather than one
+	// instrument's, so its order-request id carries the reserved NoInstrumentId: a refusal of it must
+	// not read as instrument 0's — the id still comes from the same generator, so it cannot collide
+	// with an order's. The id sent is returned so the caller can recognise the answer to this request.
+	uint64_t CancelAllOrders()
 	{
-		return SendOrder(NewOrderMassActionRequest(NextOrderRequestId(0), _config.Parties.Operator, _config.Parties.Location));
+		const OrderRequestId orderRequestId = NextOrderRequestId(Execution::OrderIdAllocator::NoInstrumentId);
+		return SendOrder(NewOrderMassActionRequest(orderRequestId, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location)) ? orderRequestId.OrderRequestID : 0;
 	}
 
 	// Register the trading parties under a freshly minted id (independent of the session id, so a re-registration never collides with a list CME still holds); only the Order Entry Service Gateway accepts this, trading gateways demand id 0. False on any non-accepting reply.
@@ -251,8 +253,8 @@ public:
 			return false;
 
 		// Step 2: Send the definition under a freshly minted id, as a sequenced business message.
-		const uint64_t registrationId = MakeUuid();
-		const size_t length = EncodePartyDetailsDefinitionRequest(_config.Parties, registrationId, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
+		const uint64_t registrationId = NewUuid();
+		const size_t length = EncodePartyDetailsDefinitionRequest(_ilink3Config.Parties, registrationId, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
 		++_outboundSeqNo;
 		PersistSequences();
 		SendFramed(length);
@@ -315,7 +317,7 @@ public:
 		// Step 2: On-demand only: define the parties for this message (id 0) as its own message, sent immediately before it.
 		if (_partyDetailsListId == 0)
 		{
-			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_config.Parties, /*partyDetailsListReqId*/ 0, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
+			const size_t partyLength = EncodePartyDetailsDefinitionRequest(_ilink3Config.Parties, /*partyDetailsListReqId*/ 0, _outboundSeqNo, static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch), _sendBuffer);
 			++_outboundSeqNo;
 			PersistSequences();
 			SendFramed(partyLength);
@@ -350,12 +352,12 @@ public:
 	void Disconnect(const std::string& reason = "normal")
 	{
 		// Step 1: If a session is open, send a Terminate so CME closes its side tidily.
-		if (SessionOpen())
+		if (IsSessionOpen())
 		{
 			Terminate terminate{};
 			terminate.Reason = reason;
 			terminate.UUID = _uuid;
-			terminate.RequestTimestamp = RequestTimestampNow();
+			terminate.RequestTimestamp = RequestTimestampUtcNow();
 			SendFramed(FrameMessage(_sendBuffer, Terminate::TemplateId, Terminate::BlockLength, &terminate, sizeof(terminate), 0));
 		}
 
@@ -374,19 +376,19 @@ public:
 	bool MaybeReconnect(uint64_t partyDetailsListId)
 	{
 		// Step 1: Pace the attempts; the address alternation across attempts covers primary and backup.
-		const int64_t now = Tools::Timestamp::UtcNow().NanosSinceEpoch;
-		if (now < _nextReconnectNanos)
+		const Tools::Timestamp now = Tools::Timestamp::UtcNow();
+		if (now < _nextReconnect)
 			return false;
-		_nextReconnectNanos = now + 1'000'000'000LL;
-		std::cout << "Segment " << _segment.MarketSegmentID << " session down; reconnecting...\n";
+		_nextReconnect = now + Tools::Duration::FromSeconds(int64_t{1});
+		std::cout << "Segment " << _marketSegment.MarketSegmentID << " session down; reconnecting...\n";
 		if (!TryReconnect())
 			return false;
 
 		// Step 2: Session back — restore what the logon cleared, then drain the replay.
 		SetPartyDetailsListId(partyDetailsListId);
-		SetReceiveTimeout(1);
-		const int64_t drainDeadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + 3'000'000'000LL;
-		while (RecoveryOutstanding() && Tools::Timestamp::UtcNow().NanosSinceEpoch < drainDeadline)
+		SetNonBlocking();
+		const Tools::Timestamp drainDeadline = Tools::Timestamp::UtcNow() + Tools::Duration::FromSeconds(int64_t{3});
+		while (RecoveryOutstanding() && Tools::Timestamp::UtcNow() < drainDeadline)
 			Poll();
 		return true;
 	}
@@ -396,28 +398,28 @@ private:
 	bool TryReconnect()
 	{
 		// Step 1: Nothing to do on a live session; otherwise start from a clean connection.
-		if (SessionOpen())
+		if (IsSessionOpen())
 			return true;
 		MarkConnectionDead();
 
 		// Step 2: Pick the address: the configured preference first, the other side on every second attempt (when a backup exists).
 		bool secondary = _useSecondary;
-		if (!_segment.SecondaryIPAddress.empty() && (_reconnectAttempts % 2) == 1)
+		if (!_marketSegment.SecondaryIPAddress.empty() && (_reconnectAttempts % 2) == 1)
 			secondary = !secondary;
 		++_reconnectAttempts;
-		const std::string ip = secondary ? _segment.SecondaryIPAddress : _segment.PrimaryIPAddress;
+		const std::string ip = secondary ? _marketSegment.SecondaryIPAddress : _marketSegment.PrimaryIPAddress;
 
 		// Step 3: Connect and log in; any failure just reports false and the owner retries.
 		try
 		{
-			_connection.Connect(ip, _config.Port, /*recvTimeoutSeconds*/ 1);
+			_connection.Connect(ip, _ilink3Config.Port, /*recvTimeoutSeconds*/ 1);
 			_state = SessionState::Connected;
 			if (!Logon())
 			{
 				MarkConnectionDead();
 				return false;
 			}
-			std::cout << "Reconnected to " << ip << " (segment " << _segment.MarketSegmentID << ").\n";
+			std::cout << "Reconnected to " << ip << " (segment " << _marketSegment.MarketSegmentID << ").\n";
 			return true;
 		}
 		catch (const std::exception& error)
@@ -456,12 +458,12 @@ private:
 		}
 
 		// Step 2: Stamp and log after the transport is done.
-		const int64_t stamp = Tools::Timestamp::UtcNow().NanosSinceEpoch;
-		if (_logger != nullptr)
-			_logger->Log(Direction::Send, stamp, 0, std::span<const uint8_t>(_sendBuffer.data(), length));
+		const Tools::Timestamp sentAt = Tools::Timestamp::UtcNow();
+		if (_cmeLogger != nullptr)
+			_cmeLogger->Log(Direction::Send, sentAt.NanosSinceEpoch, 0, std::span<const uint8_t>(_sendBuffer.data(), length));
 
 		// Step 3: Reset the silence timer.
-		_lastSendNanos = stamp;
+		_lastSend = sentAt;
 	}
 
 	// Read once (bounded by the short receive timeout) and dispatch every complete message now buffered; never blocks for a specific message.
@@ -509,13 +511,12 @@ private:
 	void MaybeSendKeepAlive()
 	{
 		// Step 1: Only meaningful once the session is open — keep-alives run through recovery too.
-		if (!SessionOpen())
+		if (!IsSessionOpen())
 			return;
 
 		// Step 2: Send at half the interval, so we are always comfortably inside it.
-		const int64_t nowNanos = Tools::Timestamp::UtcNow().NanosSinceEpoch;
-		const int64_t halfIntervalNanos = static_cast<int64_t>(_config.KeepAliveIntervalMs) * 1'000'000LL / 2;
-		if (nowNanos - _lastSendNanos >= halfIntervalNanos)
+		const Tools::Duration halfInterval = Tools::Duration::FromMilliseconds(static_cast<int64_t>(_ilink3Config.KeepAliveIntervalMs) / 2);
+		if (Tools::Timestamp::UtcNow() - _lastSend >= halfInterval)
 			SendKeepAlive();
 	}
 
@@ -661,8 +662,8 @@ private:
 	// Log a received message, strictly after it has been framed.
 	void LogRecv(int64_t stamp, const FramedMessage& message)
 	{
-		if (_logger != nullptr)
-			_logger->Log(Direction::Recv, stamp, 0, std::span<const uint8_t>(_recvBuffer.data() + _consumed, message.TotalLength));
+		if (_cmeLogger != nullptr)
+			_cmeLogger->Log(Direction::Recv, stamp, 0, std::span<const uint8_t>(_recvBuffer.data() + _consumed, message.TotalLength));
 	}
 
 	// Blocking wait for the next single message during logon (a few timeouts, then give up).

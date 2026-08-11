@@ -7,7 +7,7 @@
 //
 //   Mdp3Probe <config.xml> [channelId=310] [interfaceIp=10.220.14.4] [seconds=15]
 
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "UdpReceiver.hpp"
 #include "Mdp3Sbe.hpp"        // Mdp3::PacketHeader
 #include "TcpConnection.hpp"
@@ -26,7 +26,7 @@ namespace
 // What one joined feed has delivered so far.
 struct FeedProbe
 {
-	const Mdp3::ConnectionConfig* Connection = nullptr;
+	const Mdp3::MDP3Config* Connection = nullptr;
 	Mdp3::UdpReceiver Receiver;
 	uint64_t Packets = 0;
 	uint64_t Bytes = 0;
@@ -50,30 +50,30 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: Find the channel and show what we are about to join.
-		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
-		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
+		Mdp3::MDP3Configs config = Mdp3::MDP3Configs::Load(argv[1]);
+		const Mdp3::MDP3ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
-			std::cerr << "channel " << channelId << " not in config (" << config.Channels().size() << " channels).\n";
+			std::cerr << "channel " << channelId << " not in config (" << config.Channels.size() << " channels).\n";
 			return 1;
 		}
-		std::cout << "Channel " << channel->Id << ": " << channel->Label << "\n";
-		for (const Mdp3::ConnectionConfig& connection : channel->Connections)
-			std::cout << "  " << connection.Id << "  " << connection.Type << " " << connection.Feed
-			          << "  " << connection.Protocol << "  " << (connection.IsUdp() ? connection.Ip : connection.HostIp)
-			          << ":" << connection.Port << "\n";
+		std::cout << "Channel " << channel->ChannelId << ": " << channel->Label << "\n";
+		for (const Mdp3::MDP3Config& feed : channel->Feeds)
+			std::cout << "  " << feed.Id << "  " << feed.Type << " " << feed.Feed
+			          << "  " << feed.Protocol << "  " << (feed.IsUdp() ? feed.Ip : feed.HostIp)
+			          << ":" << feed.Port << "\n";
 
 		// Step 2: Join the incremental pair and the snapshot feed on the requested interface.
 		std::vector<FeedProbe> probes;
 		for (const char* pick : {"I:A", "I:B", "S:A"})
 		{
-			const Mdp3::ConnectionConfig* connection = channel->Get(std::string(1, pick[0]), pick[2]);
-			if (connection == nullptr || !connection->IsUdp())
+			const Mdp3::MDP3Config* feed = channel->Get(std::string(1, pick[0]), std::string(1, pick[2]));
+			if (feed == nullptr || !feed->IsUdp())
 				continue;
 			FeedProbe& probe = probes.emplace_back();
-			probe.Connection = connection;
-			probe.Receiver.Join(connection->Ip, connection->Port, interfaceIp);
-			std::cout << "Joined " << connection->Id << " (" << connection->Ip << ":" << connection->Port
+			probe.Connection = feed;
+			probe.Receiver.Join(feed->Ip, feed->Port, interfaceIp);
+			std::cout << "Joined " << feed->Id << " (" << feed->Ip << ":" << feed->Port
 			          << ") on " << interfaceIp << "\n";
 		}
 
@@ -115,7 +115,7 @@ int main(int argc, char** argv)
 		}
 
 		// Step 5: The TCP replay service as an independent reachability signal.
-		const Mdp3::ConnectionConfig* replay = channel->Get("H", 'A');
+		const Mdp3::MDP3Config* replay = channel->Get("H", "A");
 		if (replay != nullptr)
 		{
 			try

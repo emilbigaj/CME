@@ -2,7 +2,7 @@
 // commands for it and runs any static assertions in its headers.
 
 #include "BookBuilder.hpp"
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "PacketWalker.hpp"
 #include "QueueTracker.hpp"
 #include "UdpReceiver.hpp"

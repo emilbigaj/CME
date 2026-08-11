@@ -8,7 +8,7 @@
 //   [framing header : 2-byte total length, 2-byte encoding marker 0xCAFE ]
 //   [message header : 2-byte block length, 2-byte template id, 2-byte schema id, version ]
 //   [fixed body     : the generated struct for that template; its size == the block length ]
-//   [trailing data  : repeating groups or variable-length fields, when a message has them ]
+//   [trailing data  : repeating channels or variable-length fields, when a message has them ]
 // The framing total length counts the whole message including its own four bytes. The two logon
 // messages (Negotiate and Establish) end with a variable-length Credentials field CME requires
 // present but empty — two 0x00 bytes appended after the body.
@@ -65,13 +65,13 @@ inline size_t FrameMessage(std::span<uint8_t> dst, uint16_t templateId, uint16_t
 }
 
 // A session identifier: microseconds since 1970, which strictly increases through the week as CME requires.
-inline uint64_t MakeUuid()
+inline uint64_t NewUuid()
 {
 	return static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch) / 1000ULL;
 }
 
 // Current time in nanoseconds since 1970 for a request timestamp; CME rejects one over five seconds old.
-inline uint64_t RequestTimestampNow()
+inline uint64_t RequestTimestampUtcNow()
 {
 	return static_cast<uint64_t>(Tools::Timestamp::UtcNow().NanosSinceEpoch);
 }
@@ -352,7 +352,7 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	pos += Sbe::WriteGroup(body + pos, entries, count);
 	pos += Sbe::WriteGroup<PartyDetailsDefinitionRequest_NoTrdRegPublications>(body + pos, nullptr, 0);
 
-	// Step 5: Frame the whole body (root + groups); the header block length is the root only.
+	// Step 5: Frame the whole body (root + channels); the header block length is the root only.
 	return FrameMessage(dst, PartyDetailsDefinitionRequest::TemplateId, PartyDetailsDefinitionRequest::BlockLength, body, pos, 0);
 }
 
@@ -377,7 +377,7 @@ inline size_t EncodeRetransmitRequest(uint64_t uuid, uint32_t fromSeqNo, uint16_
 	RetransmitRequest request{};
 	request.UUID = uuid;
 	request.LastUUID = uuid;
-	request.RequestTimestamp = RequestTimestampNow();
+	request.RequestTimestamp = RequestTimestampUtcNow();
 	request.FromSeqNo = fromSeqNo;
 	request.MsgCount = count;
 

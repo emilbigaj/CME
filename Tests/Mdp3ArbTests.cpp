@@ -6,7 +6,7 @@
 
 #include "EfViReceiver.hpp"
 #include "FeedArbitrator.hpp"
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "PacketWalker.hpp"
 #include "Timestamp.hpp"
 
@@ -30,15 +30,15 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: The channel's two incremental feeds.
-		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
-		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
+		Mdp3::MDP3Configs config = Mdp3::MDP3Configs::Load(argv[1]);
+		const Mdp3::MDP3ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::ConnectionConfig* feedA = channel->Get("I", 'A');
-		const Mdp3::ConnectionConfig* feedB = channel->Get("I", 'B');
+		const Mdp3::MDP3Config* feedA = channel->Get("I", "A");
+		const Mdp3::MDP3Config* feedB = channel->Get("I", "B");
 		if (feedA == nullptr || feedB == nullptr)
 		{
 			std::cerr << "channel " << channelId << " lacks a redundant incremental pair.\n";

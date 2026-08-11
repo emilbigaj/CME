@@ -212,7 +212,7 @@ public:
 	{
 		OnOrderRejected(orderTarget.OrderHeader, orderTarget.OrderTargetAction, Execution::OrderRejectedSource::Server, orderTarget.OrderProfile, Reasons(reason), text);
 		if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create)
-			OnOrderState(orderTarget.OrderHeader.OrderId, orderTarget.OrderHeader.Seq, Execution::OrderStateStatus::Done, orderTarget.OrderProfile, 0, Tools::Timestamp(0), 0);
+			OnOrderState(orderTarget.OrderHeader.OrderId, orderTarget.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, orderTarget.OrderProfile, 0, Tools::Timestamp(0), 0);
 	}
 
 	// Decode this message as its concrete report type and hand it to `visit`; false if not an
@@ -274,7 +274,7 @@ public:
 		const Tools::Timestamp exchangeTimestamp(static_cast<int64_t>(report.SendingTimeEpoch));
 		OnOrderRejected(MakeHeader(orderRequest.ClientOrderId, orderRequest.Seq, exchangeTimestamp), orderRequest.Action, Execution::OrderRejectedSource::Exchange, orderRequest.OrderProfile, ReasonsFromBusinessReject(report.BusinessRejectReason), RejectText(report.BusinessRejectReason, report.Text.ToString()));
 		if (orderRequest.Action == Execution::OrderTargetAction::Create)
-			OnOrderState(orderRequest.ClientOrderId, orderRequest.Seq, Execution::OrderStateStatus::Done, orderRequest.OrderProfile, 0, exchangeTimestamp, 0);
+			OnOrderState(orderRequest.ClientOrderId, orderRequest.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, orderRequest.OrderProfile, 0, exchangeTimestamp, 0);
 	}
 
 	// Reconcile one state-changing report (accept, replace, cancel, trade, or a refused create) into
@@ -297,6 +297,7 @@ public:
 		// CME's echo is authority on the order's price/size (a trade's LastPx/LastQty are the fill's).
 		const Execution::OrderProfile orderProfile = ProfileFrom(report.Price.Mantissa, report.OrderQty, report.Side);
 		Execution::OrderStateStatus status = Execution::OrderStateStatus::Active;
+		Execution::OrderStateReason reason = Execution::OrderStateReason::Acked;
 		int32_t quantityFilled = 0;
 
 		if constexpr (std::is_same_v<Report, ExecutionReportTradeOutright>)
@@ -311,6 +312,7 @@ public:
 				Fill(fill);
 
 			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
+			reason = report.LeavesQty == 0 ? Execution::OrderStateReason::Filled : Execution::OrderStateReason::PartialFill;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportTradeSpread>)
@@ -319,24 +321,27 @@ public:
 			for (const ExecutionReportTradeSpread_NoLegs& leg : ExecutionReportTradeSpreadGroups::Of(report).NoLegs())
 				OnLegFill(clientOrderId, seq, leg, report.AggressorIndicator, exchangeTimestamp);
 			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
+			reason = report.LeavesQty == 0 ? Execution::OrderStateReason::Filled : Execution::OrderStateReason::PartialFill;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportCancel> || std::is_same_v<Report, ExecutionReportElimination>)
 		{
-			// Cancelled by us, or eliminated by CME (GTD/GTC expiry, self-match prevention, session close) — done; whatever filled before stays filled.
+			// Cancelled by us, or eliminated by CME (GTD/GTC expiry, self-match prevention, session close) — done; whatever filled before stays filled. The two are separate reasons because only one of them was asked for.
 			status = Execution::OrderStateStatus::Done;
+			reason = std::is_same_v<Report, ExecutionReportCancel> ? Execution::OrderStateReason::Canceled : Execution::OrderStateReason::Eliminated;
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportReject>)
 		{
 			status = Execution::OrderStateStatus::Done;
+			reason = Execution::OrderStateReason::Rejected;
 			OnOrderRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
 				Execution::OrderRejectedSource::Exchange, orderProfile, ReasonsFromCmeReject(report.OrdRejReason), RejectText(report.OrdRejReason, report.Text.ToString()));
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportModify>)   // New / Modify: now working at the echoed price/size.
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 
-		OnOrderState(clientOrderId, seq, status, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
+		OnOrderState(clientOrderId, seq, status, reason, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
 	}
 
 	// Reconcile one refused cancel or replace: the order stays working, so only the rejection
@@ -384,7 +389,7 @@ public:
 		const Execution::OrderState acked = LastAcked(clientOrderId);
 		if (acked.OrderHeader.OrderId != clientOrderId)
 			return;   // no longer ours to settle
-		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, acked.OrderProfile, acked.QuantityFilled, exchangeTimestamp, acked.ExchangeOrderId);
+		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Canceled, acked.OrderProfile, acked.QuantityFilled, exchangeTimestamp, acked.ExchangeOrderId);
 	}
 
 	// Fail an order the exchange does not have — the reconcile after a reconnect asked, and this one was not in the answer. It is failed as a refused create, which frees its queue-tracker slot, and its state advances to Done in the same breath: an order that does not exist must not be left Active, or the strategy waits on it forever.
@@ -396,7 +401,7 @@ public:
 		Tools::Bitset64 reason{};
 		reason.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ConnectionBroken));
 		OnOrderRejected(MakeHeader(clientOrderId, acked.OrderHeader.Seq), Execution::OrderTargetAction::Create, Execution::OrderRejectedSource::Server, acked.OrderProfile, reason, "not working at the exchange: cancelled on disconnect, or its request never arrived");
-		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, acked.OrderProfile, acked.QuantityFilled, Tools::Timestamp(0), acked.ExchangeOrderId);
+		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, acked.OrderProfile, acked.QuantityFilled, Tools::Timestamp(0), acked.ExchangeOrderId);
 	}
 
 private:
@@ -412,13 +417,17 @@ private:
 		return header;
 	}
 
-	// Publish one order state — revision, profile, status, and the exchange order id locator.
-	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId)
+	// Publish one order state — revision, profile, status, why it moved, and the exchange order id
+	// locator. The reason is not commentary: the risk ledger retires a slot's reservation on Acked and
+	// releases it on Done, so a state that mislabels an acknowledgement leaves exposure reserved against
+	// an order the exchange has already confirmed.
+	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, Execution::OrderStateReason reason, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId)
 	{
 		Execution::OrderState orderState{};
 		orderState.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTimestamp);
 		orderState.ExchangeOrderId = exchangeOrderId;
 		orderState.OrderStateStatus = status;
+		orderState.OrderStateReason = reason;
 		orderState.OrderProfile = orderProfile;
 		orderState.QuantityFilled = quantityFilled;
 		if (OrderState)

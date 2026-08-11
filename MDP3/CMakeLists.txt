@@ -5,7 +5,7 @@ project(MDP3)
 add_library(Mdp3Lib STATIC
 	"Empty.cpp"
 	"BookBuilder.hpp"
-	"ChannelConfig.hpp"
+	"MDP3Config.hpp"
 	"PacketWalker.hpp"
 	"QueueTracker.hpp"
 	"UdpReceiver.hpp"

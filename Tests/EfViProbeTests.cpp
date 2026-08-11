@@ -6,7 +6,7 @@
 //   EfViProbe <config.xml> [channelId=310] [feed=A] [interfaceIp=172.17.163.103] [seconds=10]
 
 #include "EfViReceiver.hpp"
-#include "ChannelConfig.hpp"
+#include "MDP3Config.hpp"
 #include "PacketWalker.hpp"
 #include "Timestamp.hpp"
 
@@ -30,14 +30,14 @@ int main(int argc, char** argv)
 	try
 	{
 		// Step 1: The channel's incremental feed address.
-		Mdp3::ChannelConfigs config = Mdp3::ChannelConfigs::Load(argv[1]);
-		const Mdp3::ChannelConfig* channel = config.GetChannel(channelId);
+		Mdp3::MDP3Configs config = Mdp3::MDP3Configs::Load(argv[1]);
+		const Mdp3::MDP3ChannelConfig* channel = config.GetChannel(channelId);
 		if (channel == nullptr)
 		{
 			std::cerr << "channel " << channelId << " not in config.\n";
 			return 1;
 		}
-		const Mdp3::ConnectionConfig* incremental = channel->Get("I", feed);
+		const Mdp3::MDP3Config* incremental = channel->Get("I", std::string(1, feed));
 		if (incremental == nullptr)
 		{
 			std::cerr << "channel " << channelId << " has no incremental feed " << feed << ".\n";
@@ -66,10 +66,10 @@ int main(int argc, char** argv)
 			{
 				firstSeq = sequenceNumber;
 				// Adapter arrival stamp vs this machine's clock: a steady lead means a disciplined adapter clock, zero means no stamping.
-				const int64_t softwareNanos = Tools::Timestamp::UtcNow().NanosSinceEpoch;
-				std::cout << "first packet: adapter stamp " << receiver.LastNicTimestampNanos
-				          << ", software clock " << softwareNanos
-				          << " (adapter leads by " << (softwareNanos - receiver.LastNicTimestampNanos) << " ns)\n";
+				const Tools::Timestamp softwareStamp = Tools::Timestamp::UtcNow();
+				std::cout << "first packet: adapter stamp " << receiver.LastNicTimestamp.ToString()
+				          << ", software clock " << softwareStamp.ToString()
+				          << " (adapter leads by " << (softwareStamp - receiver.LastNicTimestamp).TotalNanoseconds << " ns)\n";
 			}
 			else if (sequenceNumber != lastSeq + 1) ++gaps;
 			lastSeq = sequenceNumber;

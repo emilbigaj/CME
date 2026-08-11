@@ -92,7 +92,7 @@ public:
 	StoredSession& State() { return *_state; }
 
 	// True when the stored state belongs to the current trading week.
-	bool SameWeek() const { return _state->WeekStartSeconds == CurrentWeekStartSeconds(); }
+	bool IsSameWeek() const { return _state->WeekStartSeconds == CurrentWeekStartSeconds(); }
 
 	// Start the week over with a fresh session id and both streams at 1.
 	void BeginWeek(uint64_t uuid)

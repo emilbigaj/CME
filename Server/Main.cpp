@@ -4,60 +4,81 @@
 // with its instrument catalog, alert wiring, then the venue sessions and pinned per-segment
 // threads — then runs until asked to stop.
 //
-// The transport choice happens once, in step 2: it is the only place a runtime setting becomes a
+// The transport choice happens once, in step 4: it is the only place a runtime setting becomes a
 // type, and the whole stack beneath it is stamped out statically for kernel sockets or for kernel
 // bypass, with no indirection on the trading path.
 //
 // A logging server must already be listening beside this process — the hub connects out to it at
 // construction, and everything the strategies and the venue exchange is recorded through that tap.
 //
-//   CmeServer <CmeServer.json>
+//   CmeServer <NewRelease|Cert|Production>
 
 #include "CmeServer.hpp"
+#include "Context.hpp"
 #include "ZfConnection.hpp"
 #include "EfViReceiver.hpp"
 #include "AlertManager.hpp"
 #include "Application.hpp"
 
+#include <magic_enum.hpp>
+
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <thread>
 
 int main(int argc, char** argv)
 {
-	if (argc < 2)
+	const std::optional<ILink3::Environment> environment = argc > 1 ? magic_enum::enum_cast<ILink3::Environment>(argv[1]) : std::nullopt;
+	if (!environment)
 	{
-		std::cerr << "usage: CmeServer <CmeServer.json>\n";
+		std::cerr << "usage: CmeServer <NewRelease|Cert|Production>\n";
 		return 2;
 	}
 
+	Provider::Clock::Mode = Provider::ClockMode::Realtime;
+
 	try
 	{
-		// Step 1: Settings — the server's own file, then everything it references.
-		Server::CmeServerConfig config = Server::CmeServerConfig::Load(argv[1]);
-		std::cout << "CmeServer settings: " << config.ToString() << "\n";
-		Server::MarketSegmentAllocations marketSegmentAllocations = Server::MarketSegmentAllocations::Load(config.MarketSegmentsPath);
-		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.ILink3ConfigPath);
-		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.SecDefPath);
-		Mdp3::ChannelConfigs channels = Mdp3::ChannelConfigs::Load(config.ChannelConfigPath);
+		// Step 1: This week's CME files — the instrument universe and the channel map the exchange
+		// publishes — downloaded once per trading week and read from that week's own directory.
+		Server::StageWeeklyConfigFiles(*environment);
 
-		// Step 2: The trading server, stamped for the transport the settings chose — shared-memory hub,
-		// full instrument catalog, one gateway and market-data channel per segment.
+		// Step 2: Settings — the environment's own file, then everything it stages beside it.
+		Server::CmeServerConfig config = Server::CmeServerConfig::Load(*environment);
+		std::cout << "CmeServer settings: " << config.ToString() << "\n";
+		Server::MarketSegmentAllocations marketSegmentAllocations = Server::MarketSegmentAllocations::Load(config.GetMarketSegmentAllocationsFilePath());
+		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.GetILink3ConfigFilePath());
+		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.GetSecDefFilePath());
+		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(config.GetMDP3ConfigFilePath());
+
+		// The environment is named twice — once here, once in the credentials it points at — and trading
+		// one environment's session against another's staged instruments is not a mistake to discover live.
+		if (ilink3Config.Environment != config.Environment)
+			throw std::runtime_error("CmeServer: settings name environment " + std::string(magic_enum::enum_name(config.Environment))
+				+ " but its credentials are for " + std::string(magic_enum::enum_name(ilink3Config.Environment)));
+
+		// Step 3: The shared-memory hub the strategies connect to. It is built here, before the server
+		// that drives it, so the alert wiring can attach to its context without depending on the server.
+		std::unique_ptr<Provider::Server> server = std::make_unique<Provider::Server>(Server::MakeServerHeader(config, marketSegmentAllocations, secdef));
+		Provider::AlertManager alertManager(server->Context());
+
+		// Step 4: The trading server, stamped for the transport the settings chose — it takes the hub,
+		// the full instrument catalog, and one gateway and market-data channel per segment.
 		const bool bypassOrders = config.ILink3Transport == "TcpDirect";
 		const bool bypassMarketData = config.MarketDataTransport == "EfVi";
 		std::unique_ptr<Server::ICmeServer> cmeServer;
 		if (bypassOrders && bypassMarketData)
-			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::ZfConnection, Mdp3::EfViReceiver>>(config, marketSegmentAllocations, ilink3Config, secdef, channels);
+			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::ZfConnection, Mdp3::EfViReceiver>>(std::move(server), config, marketSegmentAllocations, ilink3Config, secdef, channels);
 		else if (bypassOrders)
-			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::ZfConnection>>(config, marketSegmentAllocations, ilink3Config, secdef, channels);
+			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::ZfConnection>>(std::move(server), config, marketSegmentAllocations, ilink3Config, secdef, channels);
 		else if (bypassMarketData)
-			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::TcpConnection, Mdp3::EfViReceiver>>(config, marketSegmentAllocations, ilink3Config, secdef, channels);
+			cmeServer = std::make_unique<Server::BasicCmeServer<ILink3::TcpConnection, Mdp3::EfViReceiver>>(std::move(server), config, marketSegmentAllocations, ilink3Config, secdef, channels);
 		else
-			cmeServer = std::make_unique<Server::CmeServer>(config, marketSegmentAllocations, ilink3Config, secdef, channels);
+			cmeServer = std::make_unique<Server::CmeServer>(std::move(server), config, marketSegmentAllocations, ilink3Config, secdef, channels);
 
-		// Step 3: Alerts — service-thread exceptions and order rejections fan out to the operators.
-		Provider::AlertManager alertManager(cmeServer->Server().Context());
+		// Step 5: Alerts — service-thread exceptions and order rejections fan out to the operators.
 		cmeServer->Exception = [&alertManager](const std::exception& error)
 		{
 			alertManager.OnException(error);
@@ -67,11 +88,11 @@ int main(int argc, char** argv)
 			alertManager.OnOrderRejected(orderRejected, message);
 		};
 
-		// Step 4: Open the order sessions, join the market-data feeds, start the pinned per-segment threads.
+		// Step 6: Open the order sessions, join the market-data feeds, start the pinned per-segment threads.
 		cmeServer->Start();
 		std::cout << "CmeServer running (" << config.ILink3Transport << " transport). Ctrl+C stops." << std::endl;
 
-		// Step 5: Stop cleanly when Tools::Application catches Ctrl+C (it installs the handlers), then park the main thread until it does.
+		// Step 7: Stop cleanly when Tools::Application catches Ctrl+C (it installs the handlers), then park the main thread until it does.
 		Tools::Application::AddExitAction("CmeServer.Stop", [&cmeServer]()
 		{
 			std::cout << "CmeServer stopping..." << std::endl;

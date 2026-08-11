@@ -5,7 +5,7 @@
 // come back. The order walks create -> resting -> cancel -> done, every hop crossing the seam:
 // strategy channel -> server -> router -> CME -> router -> server -> strategy channel.
 //
-// The server side normally runs beside a logging server; here a stub accepts its connections.
+// The server side normally runs beside a logging server; here a stub accepts its feeds.
 //
 //   CmeServerTests <settings.json> <secdef.dat> <config.xml> <securityId>
 
@@ -62,7 +62,7 @@ int main(int argc, char** argv)
 		// already be listening beside this test — the hub connects out to it as it is built.
 		ILink3::ILink3Config config = ILink3::ILink3Config::Load(argv[1]);
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argv[2]);
-		Mdp3::ChannelConfigs channels = Mdp3::ChannelConfigs::Load(argv[3]);
+		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(argv[3]);
 		const std::filesystem::path serverDirectory = Provider::ServerContext::GetDirectoryPath("CME");   // the hub a strategy connects to, in step 3
 
 		// Step 2: Start the CME server: the E-mini S&P segment on core group 2.
@@ -70,9 +70,10 @@ int main(int argc, char** argv)
 		serverConfig.ServerName = "CME";
 		serverConfig.MarketDataInterfaceIp = "10.210.19.34";
 		Server::MarketSegmentAllocations marketSegments;
-		marketSegments.Segments = {Server::MarketSegmentAllocation{"S&P 500", /*MarketSegmentId*/ 64, /*ChannelId*/ 310,
-			/*CoreGroupId*/ 2, /*MarketDataCore*/ 8, /*ExecutionCore*/ 9}};
-		Server::CmeServer cme(serverConfig, marketSegments, config, secdef, channels);
+		marketSegments.Segments = {Server::MarketSegmentAllocation{"S&P 500", /*MarketSegmentId*/ 64, /*ChannelIds*/ {310},
+			/*CoreGroupId*/ 2, /*ExecutionCore*/ 8, /*MarketDataCores*/ {9}}};
+		Server::CmeServer cme(std::make_unique<Provider::Server>(Server::MakeServerHeader(serverConfig, marketSegments, secdef)),
+			serverConfig, marketSegments, config, secdef, channels);
 		const SecDef::SecDef* loaded = secdef.GetBySecurityId(securityId);
 		if (loaded == nullptr)
 		{

@@ -2,6 +2,23 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "CmeServer NewRelease",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/alma-linux-10-debug/Server/CmeServer",
+            "args": ["NewRelease"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "CMake: build"
+        },
+        {
+            "name": "CmeServer Cert",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/alma-linux-10-debug/Server/CmeServer",
+            "args": ["Cert"],
+            "cwd": "${workspaceFolder}"
+        },
+        {
             "name": "Debug",
             "type": "lldb",
             "request": "launch",
