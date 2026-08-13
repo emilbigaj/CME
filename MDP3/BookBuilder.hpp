@@ -37,7 +37,10 @@ namespace Mdp3
 class BookBuilder
 {
 	// The most price levels one match event can touch per side of one instrument (window shift or bulk delete).
-	static constexpr int32_t MaxLevelsPerEvent = 40;
+	// One match event can span several packets — a fast-market sweep carries far more level changes
+	// than any single datagram. Sized to the trading server's own apply buffer (128 per side): what
+	// still does not fit forces a snapshot resync rather than silently corrupting the book.
+	static constexpr int32_t MaxLevelsPerEvent = 128;
 
 	// A snapshot rebuild can carry a full side plus removals for everything the book held.
 	static constexpr int32_t MaxTickLevels = 80;
@@ -48,8 +51,43 @@ class BookBuilder
 		int32_t SecurityID = 0;
 		int32_t InstrumentId = 0;
 		Schema::TickDivision TickDivider;   // exact price-mantissa -> tick conversion for this instrument
+		int32_t MarketDepth = 10;         // the venue's book window (secdef tag 264); levels shifted past it are implicitly gone
 		uint32_t LastRptSeq = 0;          // the instrument's own update sequence (resync anchor)
 		bool Synced = false;              // false until a snapshot has rebuilt this book
+	};
+
+	// One level state gathered while an instrument awaits its snapshot: the absolute state a live
+	// change gave a price, and the change's own stream number, so seeding can tell whether the
+	// snapshot photo already contains it.
+	struct RecoveryLevel
+	{
+		int32_t Ticks = 0;
+		int32_t Quantity = 0;
+		uint32_t RptSeq = 0;
+	};
+
+	// Everything gathered for one instrument while it awaits its snapshot. The snapshot is a photo
+	// of the book at one stream position; the changes that keep arriving while we wait are exactly
+	// the messages a drop-and-reseed would otherwise lose forever, so they are held here (latest
+	// state per price) and replayed over the photo at seeding. CoversFromRptSeq guards the seeding:
+	// every book change at or after that number is held, so a photo older than it has a hole and is
+	// refused in favour of the next cycle's.
+	struct Recovery
+	{
+		RecoveryLevel Bids[MaxLevelsPerEvent];
+		RecoveryLevel Asks[MaxLevelsPerEvent];
+		int32_t BidsCount = 0;
+		int32_t AsksCount = 0;
+		uint32_t CoversFromRptSeq = 0;   // 0 = gathered from the moment the book went stale
+		uint32_t HighestRptSeq = 0;      // the highest stream number seen while stale, any entry kind
+
+		void Clear()
+		{
+			BidsCount = 0;
+			AsksCount = 0;
+			CoversFromRptSeq = 0;
+			HighestRptSeq = 0;
+		}
 	};
 
 	// The absolute level changes gathered for one instrument during the current match event (latest state per price wins).
@@ -65,11 +103,12 @@ class BookBuilder
 
 	std::vector<Instrument> _instruments;   // in subscription order — slots stay stable
 	std::vector<Pending> _pending;          // parallel to _instruments
+	std::vector<Recovery> _recovery;        // parallel to _instruments
 	std::vector<int32_t> _bySecurityId;     // slot numbers sorted by SecurityID, for the hot lookup
 	std::vector<int32_t> _dirty;            // which instruments the current event touched
 
 	// The published tick is assembled here — big enough for a snapshot rebuild on both sides.
-	alignas(Data::MarketByPrice) uint8_t _tickBuffer[static_cast<size_t>(Data::MarketByPrice::SizeOf(MaxTickLevels, MaxTickLevels))]{};
+	alignas(Data::MarketByPrice) uint8_t _tickBuffer[static_cast<size_t>(Data::MarketByPrice::SizeOf(MaxLevelsPerEvent, MaxLevelsPerEvent))]{};
 
 	// Recovery state: the channel's packet sequence, and how many instruments await a snapshot.
 	uint32_t _lastPacketSeqNum = 0;
@@ -89,20 +128,25 @@ public:
 	// Counters for judgement: how the recovery machinery has been exercised.
 	uint64_t PacketGaps = 0;        // channel packet-sequence gaps (each marks everything stale)
 	uint64_t SnapshotResyncs = 0;   // books rebuilt from the snapshot feed
-	uint64_t StaleDrops = 0;        // book changes dropped while awaiting a snapshot
+	uint64_t StaleGathered = 0;     // book changes gathered while awaiting a snapshot, replayed over it
+	uint64_t GapResyncs = 0;        // books resynced because an instrument's update numbers jumped — something it needed never arrived
 	uint64_t BulkDeletes = 0;       // window-edge bulk deletes expanded and applied
 	uint64_t StatusChanges = 0;     // trading-status messages seen (logged, not yet acted on)
+	uint64_t OverflowResyncs = 0;   // books resynced because one event carried more levels than Pending holds
+	uint64_t CrossedResyncs = 0;    // books resynced because bid and ask crossed — a phantom at the touch, whatever put it there
 
 	// Register an instrument (cold, between packets); slots stay stable so a new subscription never disturbs existing pending events.
-	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor)
+	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor, int32_t marketDepth = 10)
 	{
 		Instrument instrument;
 		instrument.SecurityID = securityId;
 		instrument.InstrumentId = instrumentId;
 		instrument.TickDivider = Schema::TickDivision::FromDisplayTick(tickSize, displayFactor);
+		instrument.MarketDepth = marketDepth;
 		_instruments.push_back(instrument);
 		++_staleCount;   // stale until its first snapshot
 		_pending.push_back(Pending{});
+		_recovery.push_back(Recovery{});
 		_bySecurityId.push_back(static_cast<int32_t>(_instruments.size()) - 1);
 		std::sort(_bySecurityId.begin(), _bySecurityId.end(), [this](int32_t a, int32_t b)
 		{
@@ -174,6 +218,8 @@ public:
 					for (size_t slot = 0; slot < _instruments.size(); ++slot)
 						EmitRemovalsOnly(static_cast<int32_t>(slot), sendingTimestamp, nicTimestamp);
 					StaleAll();
+					for (Recovery& recovery : _recovery)
+						recovery.Clear();   // the numbering restarts with the channel; the old range means nothing
 					break;
 				}
 				case SecurityStatus::TemplateId:
@@ -185,8 +231,44 @@ public:
 						          << Mdp3::ToJsonLine(SecurityStatus::TemplateId, message.Body) << "\n";
 					break;
 				}
+				case MDIncrementalRefreshVolume::TemplateId:
+				{
+					const MDIncrementalRefreshVolume& volume = *message.As<MDIncrementalRefreshVolume>();
+					for (const MDIncrementalRefreshVolume_NoMDEntries& entry : MDIncrementalRefreshVolumeGroups::Of(volume).NoMDEntries())
+						AccountRptSeq(entry.SecurityID, entry.RptSeq);
+					if (volume.MatchEventIndicator.EndOfEvent())
+						endEvent();
+					break;
+				}
+				case MDIncrementalRefreshDailyStatistics::TemplateId:
+				{
+					const MDIncrementalRefreshDailyStatistics& statistics = *message.As<MDIncrementalRefreshDailyStatistics>();
+					for (const MDIncrementalRefreshDailyStatistics_NoMDEntries& entry : MDIncrementalRefreshDailyStatisticsGroups::Of(statistics).NoMDEntries())
+						AccountRptSeq(entry.SecurityID, entry.RptSeq);
+					if (statistics.MatchEventIndicator.EndOfEvent())
+						endEvent();
+					break;
+				}
+				case MDIncrementalRefreshLimitsBanding::TemplateId:
+				{
+					const MDIncrementalRefreshLimitsBanding& banding = *message.As<MDIncrementalRefreshLimitsBanding>();
+					for (const MDIncrementalRefreshLimitsBanding_NoMDEntries& entry : MDIncrementalRefreshLimitsBandingGroups::Of(banding).NoMDEntries())
+						AccountRptSeq(entry.SecurityID, entry.RptSeq);
+					if (banding.MatchEventIndicator.EndOfEvent())
+						endEvent();
+					break;
+				}
+				case MDIncrementalRefreshSessionStatistics::TemplateId:
+				{
+					const MDIncrementalRefreshSessionStatistics& statistics = *message.As<MDIncrementalRefreshSessionStatistics>();
+					for (const MDIncrementalRefreshSessionStatistics_NoMDEntries& entry : MDIncrementalRefreshSessionStatisticsGroups::Of(statistics).NoMDEntries())
+						AccountRptSeq(entry.SecurityID, entry.RptSeq);
+					if (statistics.MatchEventIndicator.EndOfEvent())
+						endEvent();
+					break;
+				}
 				default:
-					break;   // statistics messages: later phases
+					break;   // long-quantity variants (fixed income only) and administrative messages
 			}
 		}
 	}
@@ -235,28 +317,66 @@ private:
 	// Gather one book-level change into its instrument's pending event state.
 	void GatherLevel(const MDIncrementalRefreshBook_NoMDEntries& entry, uint64_t transactTime)
 	{
-		// Step 1: Real bid/offer levels only (implied and reset entries come with later phases).
-		const bool isBid = entry.MDEntryType == MDEntryTypeBook::Bid;
-		if (!isBid && entry.MDEntryType != MDEntryTypeBook::Offer)
-			return;
 		const int32_t slot = Get(entry.SecurityID);
 		if (slot < 0)
 			return;
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		Pending& pending = _pending[static_cast<size_t>(slot)];
+		Recovery& recovery = _recovery[static_cast<size_t>(slot)];
 
-		// Step 2: The recovery gate: a stale book takes nothing until its snapshot; a synced one takes only changes past its resync anchor.
-		if (!instrument.Synced)
+		// Step 1: Real bid/offer levels build the book; every other entry kind (implied levels, resets)
+		// still consumes the instrument's stream numbers, so it is accounted before being skipped.
+		const bool isBid = entry.MDEntryType == MDEntryTypeBook::Bid;
+		if (!isBid && entry.MDEntryType != MDEntryTypeBook::Offer)
 		{
-			++StaleDrops;
+			BumpRptSeq(instrument, recovery, entry.RptSeq);
 			return;
 		}
+
+		const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
+		const bool isBulkDelete = entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom;
+
+		// Step 2: While the book awaits its snapshot, gather instead of dropping: the snapshot is a photo
+		// at one stream position, and the changes arriving now are exactly what the photo will not hold.
+		// A bulk delete cannot be gathered faithfully (a range over a book we do not trust), so the
+		// gathered range restarts after it and only a photo that already contains it may seed.
+		if (!instrument.Synced)
+		{
+			++StaleGathered;
+			recovery.HighestRptSeq = std::max(recovery.HighestRptSeq, entry.RptSeq);
+			if (isBulkDelete)
+			{
+				recovery.BidsCount = 0;
+				recovery.AsksCount = 0;
+				recovery.CoversFromRptSeq = entry.RptSeq + 1;
+				return;
+			}
+			FoldRecovery(recovery, isBid, ticks, entry.MDUpdateAction == MDUpdateAction::Delete ? 0 : entry.MDEntrySize, entry.RptSeq);
+			return;
+		}
+
+		// Step 3: The continuity audit. A duplicate is skipped; a jump past the expected number means
+		// messages this instrument needed never arrived — the book cannot be trusted, so this change
+		// starts the gathered range and the snapshot re-seeds from under it.
 		if (entry.RptSeq <= instrument.LastRptSeq)
 			return;
+		if (entry.RptSeq != instrument.LastRptSeq + 1)
+		{
+			MarkStale(instrument, GapResyncs, "update numbers jumped");
+			++StaleGathered;
+			recovery.HighestRptSeq = entry.RptSeq;
+			if (isBulkDelete)
+			{
+				recovery.CoversFromRptSeq = entry.RptSeq + 1;
+				return;
+			}
+			recovery.CoversFromRptSeq = entry.RptSeq;
+			FoldRecovery(recovery, isBid, ticks, entry.MDUpdateAction == MDUpdateAction::Delete ? 0 : entry.MDEntrySize, entry.RptSeq);
+			return;
+		}
 		instrument.LastRptSeq = entry.RptSeq;
 
-		// Step 3: A bulk delete clears everything at or beyond one price toward the top (delete-thru) or bottom (delete-from); expand against pending and current book into per-level removals.
-		const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
+		// Step 4: A bulk delete clears everything at or beyond one price toward the top (delete-thru) or bottom (delete-from); expand against pending and current book into per-level removals.
 		if (entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom)
 		{
 			++BulkDeletes;
@@ -276,21 +396,31 @@ private:
 				Data::Level current[MaxTickLevels];
 				const int32_t currentCount = ReadSide(instrument.InstrumentId, isBid, current, MaxTickLevels);
 				for (int32_t i = 0; i < currentCount; ++i)
-					if (inRange(current[i].Ticks))
-						FoldPending(pending, isBid, current[i].Ticks, 0);
+					if (inRange(current[i].Ticks) && !FoldPending(pending, isBid, current[i].Ticks, 0))
+					{
+						MarkStale(instrument, OverflowResyncs, "bulk delete overflowed the event");
+						return;
+					}
 			}
 			MarkDirty(slot, pending, transactTime);
 			return;
 		}
 
-		// Step 4: The level's new absolute state (zero when deleted) folded into the pending side.
+		// Step 5: The level's new absolute state (zero when deleted) folded into the pending side; an
+		// event too large to gather is not applied piecemeal — the snapshot rebuilds the whole book.
 		const int32_t quantity = entry.MDUpdateAction == MDUpdateAction::Delete ? 0 : entry.MDEntrySize;
-		FoldPending(pending, isBid, ticks, quantity);
+		if (!FoldPending(pending, isBid, ticks, quantity))
+		{
+			MarkStale(instrument, OverflowResyncs, "the event overflowed the pending side");
+			return;
+		}
 		MarkDirty(slot, pending, transactTime);
 	}
 
-	// Fold one absolute level state into the pending side (the latest state per price wins).
-	void FoldPending(Pending& pending, bool isBid, int32_t ticks, int32_t quantity)
+	// Fold one absolute level state into the pending side (the latest state per price wins). False when
+	// the side is full: a fold that cannot land MUST NOT be dropped silently — a lost removal is a
+	// phantom level for the rest of the session — so the caller sends the book back to its snapshot.
+	bool FoldPending(Pending& pending, bool isBid, int32_t ticks, int32_t quantity)
 	{
 		Data::Level* levels = isBid ? pending.Bids : pending.Asks;
 		int32_t& count = isBid ? pending.BidsCount : pending.AsksCount;
@@ -299,11 +429,86 @@ private:
 			if (levels[i].Ticks == ticks)
 			{
 				levels[i].Quantity = quantity;
+				return true;
+			}
+		}
+		if (count >= MaxLevelsPerEvent)
+			return false;
+		levels[count++] = Data::Level{ticks, quantity};
+		return true;
+	}
+
+	// Send one instrument back to its snapshot: the book can no longer be trusted, and the snapshot
+	// feed rebuilds it within its cycle — a few seconds of a held book instead of a corrupt one.
+	void MarkStale(Instrument& instrument, uint64_t& reasonCounter, const char* reason)
+	{
+		if (!instrument.Synced)
+			return;
+		instrument.Synced = false;
+		++_staleCount;
+		++reasonCounter;
+		std::cout << "BookBuilder: SecurityID " << instrument.SecurityID << " resyncing from snapshot (" << reason << ").\n";
+	}
+
+	// Hold the absolute state one live change gave one price while its book awaits a snapshot; the
+	// latest state per price wins. On overflow the gathered range restarts at this change — the
+	// seeding guard then refuses any photo from before the restart, so nothing is silently skipped.
+	void FoldRecovery(Recovery& recovery, bool isBid, int32_t ticks, int32_t quantity, uint32_t rptSeq)
+	{
+		RecoveryLevel* levels = isBid ? recovery.Bids : recovery.Asks;
+		int32_t& count = isBid ? recovery.BidsCount : recovery.AsksCount;
+		for (int32_t i = 0; i < count; ++i)
+		{
+			if (levels[i].Ticks == ticks)
+			{
+				levels[i].Quantity = quantity;
+				levels[i].RptSeq = rptSeq;
 				return;
 			}
 		}
-		if (count < MaxLevelsPerEvent)
-			levels[count++] = Data::Level{ticks, quantity};
+		if (count >= MaxLevelsPerEvent)
+		{
+			recovery.BidsCount = 0;
+			recovery.AsksCount = 0;
+			recovery.CoversFromRptSeq = rptSeq;
+		}
+		RecoveryLevel* side = isBid ? recovery.Bids : recovery.Asks;
+		int32_t& sideCount = isBid ? recovery.BidsCount : recovery.AsksCount;
+		side[sideCount++] = RecoveryLevel{ticks, quantity, rptSeq};
+	}
+
+	// Account one stream number that carries no book state to fold — a trade, a statistic, an entry
+	// kind we do not build. These consume the same per-instrument numbering as book changes, so the
+	// continuity audit must see them or it would mistake a settlement update for loss. False when
+	// the number was already seen; a jump past the expected number means messages this instrument
+	// needed never arrived, and its book goes back to the snapshot.
+	bool BumpRptSeq(Instrument& instrument, Recovery& recovery, uint32_t rptSeq)
+	{
+		if (!instrument.Synced)
+		{
+			recovery.HighestRptSeq = std::max(recovery.HighestRptSeq, rptSeq);
+			return true;   // an event is still real while the book recovers; only the dedupe is suspended
+		}
+		if (rptSeq <= instrument.LastRptSeq)
+			return false;
+		if (rptSeq != instrument.LastRptSeq + 1)
+		{
+			MarkStale(instrument, GapResyncs, "update numbers jumped");
+			recovery.CoversFromRptSeq = rptSeq + 1;   // book changes from the next number onward are gathered; this one held no book state
+			recovery.HighestRptSeq = rptSeq;
+			return true;
+		}
+		instrument.LastRptSeq = rptSeq;
+		return true;
+	}
+
+	// The stream accounting for a statistics entry: resolve the instrument and bump.
+	void AccountRptSeq(int32_t securityId, uint32_t rptSeq)
+	{
+		const int32_t slot = Get(securityId);
+		if (slot < 0)
+			return;
+		BumpRptSeq(_instruments[static_cast<size_t>(slot)], _recovery[static_cast<size_t>(slot)], rptSeq);
 	}
 
 	// Note the instrument as touched by the current match event.
@@ -357,7 +562,38 @@ private:
 				side[count++] = Data::Level{static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa)), entry.MDEntrySize};
 		}
 
-		// Step 3: Removals: whatever the book holds that the snapshot no longer shows.
+		// Step 3: The photo was taken at stream position RptSeq; replay the gathered live changes the
+		// photo cannot contain. A photo older than the gathered range has a hole between the two —
+		// refuse it and take a later cycle's. States are absolute, so replay is overwrite-by-price.
+		Recovery& recovery = _recovery[static_cast<size_t>(slot)];
+		if (recovery.CoversFromRptSeq > snapshot.RptSeq + 1)
+			return;
+		for (const bool isBid : {true, false})
+		{
+			const RecoveryLevel* gathered = isBid ? recovery.Bids : recovery.Asks;
+			const int32_t gatheredCount = isBid ? recovery.BidsCount : recovery.AsksCount;
+			Data::Level* side = isBid ? bidLevels : askLevels;
+			int32_t& count = isBid ? bidsCount : asksCount;
+			for (int32_t g = 0; g < gatheredCount; ++g)
+			{
+				if (gathered[g].RptSeq <= snapshot.RptSeq)
+					continue;   // the photo already contains this state
+				bool found = false;
+				for (int32_t k = 0; k < count && !found; ++k)
+					if (side[k].Ticks == gathered[g].Ticks)
+					{
+						side[k].Quantity = gathered[g].Quantity;
+						found = true;
+					}
+				if (found)
+					continue;
+				if (count >= MaxTickLevels)
+					return;   // no room to replay faithfully; keep gathering and take the next cycle's photo
+				side[count++] = Data::Level{gathered[g].Ticks, gathered[g].Quantity};
+			}
+		}
+
+		// Step 4: Removals: whatever the book holds that the snapshot no longer shows.
 		if (ReadSide)
 		{
 			for (const bool isBid : {true, false})
@@ -377,14 +613,16 @@ private:
 			}
 		}
 
-		// Step 4: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing).
+		// Step 5: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing).
 		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp, bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
 
-		// Step 5: Drop any half-gathered stale event, and sync at the snapshot's anchor.
+		// Step 6: Drop any half-gathered stale event and sync — at the photo's position or the highest
+		// gathered number, whichever the book now actually reflects.
 		Pending& pending = _pending[static_cast<size_t>(slot)];
 		pending.BidsCount = 0;
 		pending.AsksCount = 0;
-		instrument.LastRptSeq = snapshot.RptSeq;
+		instrument.LastRptSeq = std::max(snapshot.RptSeq, recovery.HighestRptSeq);
+		recovery.Clear();
 		instrument.Synced = true;
 		--_staleCount;
 		++SnapshotResyncs;
@@ -432,16 +670,97 @@ private:
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			Pending& pending = _pending[static_cast<size_t>(slot)];
 
-			// Step 1: Assemble and publish the update tick — even all-zero-level, since a dirty slot still closes the event.
+			// Step 1: Enforce the venue's window. An insert that pushes the bottom level out carries no
+			// delete for it — the shift is the removal — so any merged level past the window is emitted as one.
+			int32_t bestBidTicks = 0;
+			int32_t bestAskTicks = 0;
+			bool hasBid = false;
+			bool hasAsk = false;
+			TrimBeyondDepth(instrument, pending, true, bestBidTicks, hasBid);
+			TrimBeyondDepth(instrument, pending, false, bestAskTicks, hasAsk);
+
+			// Step 2: A crossed or locked book is a phantom at the touch — whatever caused it, publishing
+			// it would hand the strategy an arbitrage that does not exist. Hold the last good book and resync.
+			if (hasBid && hasAsk && bestBidTicks >= bestAskTicks)
+			{
+				MarkStale(instrument, CrossedResyncs, "bid and ask crossed");
+				pending.BidsCount = 0;
+				pending.AsksCount = 0;
+				pending.Dirty = false;
+				continue;
+			}
+
+			// Step 3: Assemble and publish the update tick — even all-zero-level, since a dirty slot still closes the event.
 			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
 			         /*allowEmpty*/ true);
 
-			// Step 2: Reset the slot for the next event.
+			// Step 4: Reset the slot for the next event.
 			pending.BidsCount = 0;
 			pending.AsksCount = 0;
 			pending.Dirty = false;
 		}
 		_dirty.clear();
+	}
+
+	// Fold removals into the pending side for every level the finished event leaves beyond the venue's
+	// window. CME's market-by-price book is a fixed-depth window with positional semantics: an insert
+	// shifts the bottom level off the book without a delete of its own, so a price-keyed book that only
+	// applies explicit changes accumulates a tail of dead levels below the window — dead exactly because
+	// the venue will never mention them again. Runs once per dirty instrument per event; the sides are
+	// tens of levels, so the quadratic scans are cheaper than any structure they would replace. A removal
+	// beyond what the pending side can hold is dropped and caught by the next event's trim.
+	void TrimBeyondDepth(Instrument& instrument, Pending& pending, bool isBid, int32_t& bestSurvivorTicks, bool& hasSurvivor)
+	{
+		bestSurvivorTicks = 0;
+		hasSurvivor = false;
+		if (!ReadSide)
+			return;
+
+		// Step 1: The authoritative side overlaid with this event's pending states — the book as it will
+		// stand once this event publishes.
+		Data::Level merged[MaxTickLevels + MaxLevelsPerEvent];
+		int32_t mergedCount = ReadSide(instrument.InstrumentId, isBid, merged, MaxTickLevels);
+		const Data::Level* pendingLevels = isBid ? pending.Bids : pending.Asks;
+		const int32_t pendingCount = isBid ? pending.BidsCount : pending.AsksCount;
+		for (int32_t p = 0; p < pendingCount; ++p)
+		{
+			bool found = false;
+			for (int32_t m = 0; m < mergedCount && !found; ++m)
+				if (merged[m].Ticks == pendingLevels[p].Ticks)
+				{
+					merged[m].Quantity = pendingLevels[p].Quantity;
+					found = true;
+				}
+			if (!found)
+				merged[mergedCount++] = pendingLevels[p];
+		}
+
+		// Step 2: Find the worst price still inside the window among the surviving levels.
+		int32_t survivorTicks[MaxTickLevels + MaxLevelsPerEvent];
+		int32_t survivors = 0;
+		for (int32_t m = 0; m < mergedCount; ++m)
+			if (merged[m].Quantity > 0)
+			{
+				survivorTicks[survivors++] = merged[m].Ticks;
+				if (!hasSurvivor || (isBid ? merged[m].Ticks > bestSurvivorTicks : merged[m].Ticks < bestSurvivorTicks))
+				{
+					bestSurvivorTicks = merged[m].Ticks;
+					hasSurvivor = true;
+				}
+			}
+		if (survivors <= instrument.MarketDepth)
+			return;
+		std::nth_element(survivorTicks, survivorTicks + (instrument.MarketDepth - 1), survivorTicks + survivors,
+			[isBid](int32_t a, int32_t b) { return isBid ? a > b : a < b; });
+		const int32_t worstShownTicks = survivorTicks[instrument.MarketDepth - 1];
+
+		// Step 3: Everything surviving beyond it is the venue's implicit removal.
+		for (int32_t m = 0; m < mergedCount; ++m)
+			if (merged[m].Quantity > 0 && (isBid ? merged[m].Ticks < worstShownTicks : merged[m].Ticks > worstShownTicks) && !FoldPending(pending, isBid, merged[m].Ticks, 0))
+			{
+				MarkStale(instrument, OverflowResyncs, "window removals overflowed the event");
+				return;
+			}
 	}
 
 	// Feed the order events piggybacked on a book message to the queue tracker; each references the level entry naming its instrument, side, and price.
@@ -503,6 +822,10 @@ private:
 		if (slot < 0)
 			return;
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+
+		// A trade consumes a stream number like any book change; a duplicate is not re-published.
+		if (!BumpRptSeq(instrument, _recovery[static_cast<size_t>(slot)], entry.RptSeq))
+			return;
 
 		Data::Trade trade{};
 		trade.TickHeader = Data::TickHeader

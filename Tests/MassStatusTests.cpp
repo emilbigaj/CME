@@ -54,13 +54,13 @@ int main()
 	// hide every resting good-till order from the answer and the reconcile would fail them.
 	std::cout << "OrderMassStatusRequest as built:\n";
 	const uint64_t massStatusReqId = 1234567890123456789ULL;
-	const OrderMassStatusRequest request = NewOrderMassStatusRequest(massStatusReqId, "EBIGAJ", "CHI");
+	const OrderMassStatusRequest request = NewOrderMassStatusRequest(massStatusReqId, /*marketSegmentId*/ 64, "EBIGAJ", "CHI");
 	Check("MassStatusReqID",   request.MassStatusReqID, massStatusReqId);
-	Check("MassStatusReqType", static_cast<uint8_t>(request.MassStatusReqType), static_cast<uint8_t>(MassStatusReqTyp::AllOrders));
+	Check("MassStatusReqType", static_cast<uint8_t>(request.MassStatusReqType), static_cast<uint8_t>(MassStatusReqTyp::MarketSegment));   // the all-orders scope is CGW-only; an MSGW session sending it draws reject 115
 	Check("OrdStatusReqType absent", static_cast<uint8_t>(request.OrdStatusReqType), ByteNull);
 	Check("TimeInForce absent",      static_cast<uint8_t>(request.TimeInForce), ByteNull);
 	Check("SecurityID absent",       request.SecurityID, Int32Null);
-	Check("MarketSegmentID absent",  request.MarketSegmentID, ByteNull);
+	Check("MarketSegmentID named",  request.MarketSegmentID, uint8_t{64});   // required with segment scope
 	Check("ManualOrderIndicator automated", static_cast<uint8_t>(request.ManualOrderIndicator), static_cast<uint8_t>(ManualOrdIndReq::Automated));
 	CheckTrue("SenderID stamped", request.SenderID.ToString() == "EBIGAJ");
 	CheckTrue("Location stamped", request.Location.ToString() == "CHI");
@@ -77,18 +77,18 @@ int main()
 	Check("template id", framed.TemplateId, OrderMassStatusRequest::TemplateId);
 	const OrderMassStatusRequest* decoded = framed.As<OrderMassStatusRequest>();
 	Check("decoded MassStatusReqID", decoded->MassStatusReqID, massStatusReqId);
-	Check("decoded request type",    static_cast<uint8_t>(decoded->MassStatusReqType), static_cast<uint8_t>(MassStatusReqTyp::AllOrders));
+	Check("decoded request type",    static_cast<uint8_t>(decoded->MassStatusReqType), static_cast<uint8_t>(MassStatusReqTyp::MarketSegment));
 	Check("decoded TimeInForce absent", static_cast<uint8_t>(decoded->TimeInForce), ByteNull);
 
 	// Step 3: The cancel-everything request. Same trap as above and worse consequences — a filter set
 	// where CME expects absence leaves the orders it excluded resting after a kill switch was pulled.
 	std::cout << "OrderMassActionRequest as built:\n";
 	const uint64_t orderRequestId = 987654321ULL;
-	const OrderMassActionRequest cancelAll = NewOrderMassActionRequest(orderRequestId, "EBIGAJ", "CHI");
+	const OrderMassActionRequest cancelAll = NewOrderMassActionRequest(orderRequestId, /*marketSegmentId*/ 64, "EBIGAJ", "CHI");
 	Check("OrderRequestID",   cancelAll.OrderRequestID, orderRequestId);
-	Check("MassActionScope",  static_cast<uint8_t>(cancelAll.MassActionScope), static_cast<uint8_t>(MassActionScope::All));
+	Check("MassActionScope",  static_cast<uint8_t>(cancelAll.MassActionScope), static_cast<uint8_t>(MassActionScope::MarketSegmentID));   // same rule as the status request
 	Check("SecurityID absent",            cancelAll.SecurityID, Int32Null);
-	Check("MarketSegmentID absent",       cancelAll.MarketSegmentID, ByteNull);
+	Check("MarketSegmentID named",       cancelAll.MarketSegmentID, uint8_t{64});
 	Check("MassCancelRequestType absent", static_cast<uint8_t>(cancelAll.MassCancelRequestType), ByteNull);
 	Check("Side absent (both sides)",     static_cast<uint8_t>(cancelAll.Side), ByteNull);
 	Check("OrdType absent (all types)",   static_cast<uint8_t>(cancelAll.OrdType), static_cast<uint8_t>(0));   // charNULL is 0, not 255
@@ -102,7 +102,7 @@ int main()
 	FramedMessage cancelFramed{};
 	CheckTrue("frames back", TryFrame(std::span<const uint8_t>(cancelBuffer, cancelLength), cancelFramed));
 	Check("template id", cancelFramed.TemplateId, OrderMassActionRequest::TemplateId);
-	Check("decoded scope", static_cast<uint8_t>(cancelFramed.As<OrderMassActionRequest>()->MassActionScope), static_cast<uint8_t>(MassActionScope::All));
+	Check("decoded scope", static_cast<uint8_t>(cancelFramed.As<OrderMassActionRequest>()->MassActionScope), static_cast<uint8_t>(MassActionScope::MarketSegmentID));
 
 	// Step 4: Time-in-force reaching the wire. A wrong value here is not a rejected order — it is an
 	// order that rests when the strategy meant it to kill, so every mapping is pinned.

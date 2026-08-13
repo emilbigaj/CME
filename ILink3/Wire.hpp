@@ -241,19 +241,21 @@ inline OrderCancelReplaceRequest NewReplace(int32_t securityId, SideReq side, ui
 	replace.OrdType = OrderTypeReq::Limit;
 	replace.TimeInForce = timeInForce;
 	replace.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
-	replace.OFMOverride = OFMOverrideReq::Disabled;   // keep the order's queue position when possible
+	replace.OFMOverride = OFMOverrideReq::Enabled;   // total-order-quantity semantics: booked fills count against the new OrderQty; Disabled rebases the chain (CumQty 0) and overfills by whatever filled before the amend
 
 	// Step 2: Everything optional we are not using, set to "not present".
 	SetUnusedOptionalFields(replace);
 	return replace;
 }
 
-// Build an OrderMassStatusRequest asking what this session still has working. Every optional filter is
-// left absent so the answer is as wide as it can be: scope is the session and firm, and an absent
-// time-in-force means day, good-till-cancel and good-till-date alike. This matters — a filter that
-// failed to match would come back as "nothing working" and condemn a live order. The gateway fills
-// SeqNum and SendingTimeEpoch on send.
-inline OrderMassStatusRequest NewOrderMassStatusRequest(uint64_t massStatusReqId, const std::string& senderId, const std::string& location, bool manual = false)
+// Build an OrderMassStatusRequest asking what this session still has working. The scope is the
+// session's own market segment, stated explicitly: the "all orders" scope (585=7) exists only on
+// the legacy Convenience Gateway, and an MSGW session sending it draws reject 115 "Enum Not
+// Supported" — segment scope (585=100) with tag 1300 named is the widest a Market Segment Gateway
+// serves, and the session is one segment, so it is the same answer. Every remaining filter stays
+// absent so nothing narrows it: a filter that failed to match would come back as "nothing working"
+// and condemn a live order. The gateway fills SeqNum and SendingTimeEpoch on send.
+inline OrderMassStatusRequest NewOrderMassStatusRequest(uint64_t massStatusReqId, int32_t marketSegmentId, const std::string& senderId, const std::string& location, bool manual = false)
 {
 	constexpr int32_t Int32Null = 2147483647;   // Int32NULL not present
 	constexpr uint8_t ByteNull = 255;           // uInt8NULL not present
@@ -263,20 +265,23 @@ inline OrderMassStatusRequest NewOrderMassStatusRequest(uint64_t massStatusReqId
 	request.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	request.SenderID = senderId;
 	request.Location = location;
-	request.MassStatusReqType = MassStatusReqTyp::AllOrders;               // the one required filter: every working order on this session and firm
+	request.MassStatusReqType = MassStatusReqTyp::MarketSegment;           // the one required filter: every working order on this segment (which is this whole session)
+	request.MarketSegmentID = static_cast<uint8_t>(marketSegmentId);       // tag 1300 — required with segment scope
 	request.OrdStatusReqType = static_cast<MassStatusOrdTyp>(ByteNull);    // absent: not narrowed to one operator or account
 	request.TimeInForce = static_cast<MassStatusTIF>(ByteNull);            // absent: day, good-till-cancel and good-till-date
 	request.SecurityID = Int32Null;                                       // absent: not one instrument
-	request.MarketSegmentID = ByteNull;                                    // absent: the session already is one segment
 	return request;
 }
 
 // Build an OrderMassActionRequest to pull every order this session has working — the kill switch.
-// Scope is the whole session and firm, and every optional narrowing filter is left absent, which CME
-// reads as "both sides, all order types, all day and good-till orders": a filter set here would leave
-// the orders it excluded resting, which is the one outcome a cancel-everything must never produce.
-// The gateway fills SeqNum and SendingTimeEpoch on send.
-inline OrderMassActionRequest NewOrderMassActionRequest(uint64_t orderRequestId, const std::string& senderId, const std::string& location, bool manual = false)
+// The scope is the session's own market segment, stated explicitly: the "all" scope (1374=7) exists
+// only on the legacy Convenience Gateway, and an MSGW session sending it draws reject 115 "Enum Not
+// Supported" — segment scope with tag 1300 named covers everything a Market Segment Gateway session
+// can hold. Every remaining filter is left absent, which CME reads as "both sides, all order types,
+// all day and good-till orders": a filter set here would leave the orders it excluded resting, which
+// is the one outcome a cancel-everything must never produce. The gateway fills SeqNum and
+// SendingTimeEpoch on send.
+inline OrderMassActionRequest NewOrderMassActionRequest(uint64_t orderRequestId, int32_t marketSegmentId, const std::string& senderId, const std::string& location, bool manual = false)
 {
 	constexpr int32_t Int32Null = 2147483647;   // Int32NULL not present
 	constexpr uint8_t ByteNull = 255;           // uInt8NULL / enumNULL not present
@@ -287,9 +292,9 @@ inline OrderMassActionRequest NewOrderMassActionRequest(uint64_t orderRequestId,
 	request.ManualOrderIndicator = manual ? ManualOrdIndReq::Manual : ManualOrdIndReq::Automated;
 	request.SenderID = senderId;
 	request.Location = location;
-	request.MassActionScope = MassActionScope::All;                          // the one required filter: every working order on this session and firm
+	request.MassActionScope = MassActionScope::MarketSegmentID;              // the one required filter: every working order on this segment (which is this whole session)
+	request.MarketSegmentID = static_cast<uint8_t>(marketSegmentId);         // tag 1300 — required with segment scope
 	request.SecurityID = Int32Null;                                          // absent: not one instrument
-	request.MarketSegmentID = ByteNull;                                      // absent: the session already is one segment
 	request.MassCancelRequestType = static_cast<MassCxlReqTyp>(ByteNull);    // absent: not narrowed to one operator or account
 	request.Side = static_cast<SideNULL>(ByteNull);                          // absent: both sides
 	request.OrdType = static_cast<MassActionOrdTyp>(CharNull);               // absent: every order type

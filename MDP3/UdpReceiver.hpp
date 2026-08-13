@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -57,6 +58,15 @@ public:
 		// Step 3: Allow other consumers or a capture tool to share the same group and port.
 		int one = 1;
 		::setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+		// Ask for a deep receive buffer: a fast-market burst must queue in the kernel while the owner
+		// thread works, and an overrun here is a feed gap — every book on the channel goes back to its
+		// snapshot. The kernel grants at most net.core.rmem_max; say so when it gives less.
+		int receiveBufferBytes = 16 * 1024 * 1024;
+		::setsockopt(_fd, SOL_SOCKET, SO_RCVBUF, &receiveBufferBytes, sizeof(receiveBufferBytes));
+		socklen_t granted = sizeof(receiveBufferBytes);
+		if (::getsockopt(_fd, SOL_SOCKET, SO_RCVBUF, &receiveBufferBytes, &granted) == 0 && receiveBufferBytes < 16 * 1024 * 1024)
+			std::cout << "UdpReceiver: kernel granted a " << receiveBufferBytes << "-byte receive buffer; raise net.core.rmem_max for burst headroom.\n";
 
 		// Step 4: Never block. A receive returns whatever has already arrived and hands control straight
 		// back, so the thread driving this feed stays free to serve the others it owns and to apply the

@@ -73,11 +73,20 @@ int main(int argc, char** argv)
 				levels[count++] = enumerator.Current();
 			return count;
 		};
-		builder.Subscribe(securityId, /*instrumentId*/ 0, tickSize, instrument->DisplayFactor());
+		builder.Subscribe(securityId, /*instrumentId*/ 0, tickSize, instrument->DisplayFactor(), instrument->MarketDepth);
+		int32_t deepestBids = 0;
+		int32_t deepestAsks = 0;
+		int32_t crossedTicks = 0;
 		builder.OnMarketByPrice = [&](Data::MarketByPrice&, std::span<uint8_t> span)
 		{
 			++updates;
 			book.TrySet(span);
+			// The venue's window is the whole book: a side deeper than the market depth means stale levels are surviving.
+			deepestBids = std::max(deepestBids, book.Bids.Count());
+			deepestAsks = std::max(deepestAsks, book.Asks.Count());
+			// A locked or crossed book is a phantom at the touch: the venue matches, it never locks.
+			if (book.Bids.Count() > 0 && book.Asks.Count() > 0 && book.BestBid().Ticks >= book.BestAsk().Ticks)
+				++crossedTicks;
 			const Data::Level bid = book.BestBid();
 			const Data::Level ask = book.BestAsk();
 			if (bid.Ticks != lastBid.Ticks || bid.Quantity != lastBid.Quantity || ask.Ticks != lastAsk.Ticks || ask.Quantity != lastAsk.Quantity)
@@ -115,8 +124,15 @@ int main(int argc, char** argv)
 		// Step 5: The tallies the recovery layer will care about.
 		std::cout << "\n---- " << updates << " book updates, " << trades << " trades, "
 		          << builder.SnapshotResyncs << " snapshot resyncs, " << builder.PacketGaps << " packet gaps, "
-		          << builder.StaleDrops << " stale drops, " << builder.BulkDeletes << " bulk deletes ----\n";
-		return updates > 0 ? 0 : 1;
+		          << builder.StaleGathered << " stale-gathered, " << builder.BulkDeletes << " bulk deletes, "
+		          << builder.GapResyncs << " gap resyncs, " << builder.CrossedResyncs << " crossed resyncs, " << builder.OverflowResyncs << " overflow resyncs ----\n";
+		std::cout << "deepest book seen: " << deepestBids << " bids, " << deepestAsks << " asks (window " << instrument->MarketDepth << "), crossed ticks: " << crossedTicks << "\n";
+		const bool windowHeld = deepestBids <= instrument->MarketDepth && deepestAsks <= instrument->MarketDepth;
+		if (!windowHeld)
+			std::cout << "FAIL: the book exceeded the venue's window; stale levels are surviving.\n";
+		if (crossedTicks > 0)
+			std::cout << "FAIL: the book locked or crossed; a phantom level is sitting at the touch.\n";
+		return updates > 0 && windowHeld && crossedTicks == 0 ? 0 : 1;
 	}
 	catch (const std::exception& error)
 	{

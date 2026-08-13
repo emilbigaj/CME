@@ -92,8 +92,15 @@ class BasicCmeServer : public ICmeServer
 		MdReceiver SnapshotDataReceiver;                 // read only while any instrument awaits a snapshot
 		Mdp3::BookBuilder Books;
 
-		// Instrument ids the admin thread hands over to subscribe; the market-data thread reads the rest — SecurityID, tick, display factor — straight from each one's catalog header.
-		Tools::ObjectQueue<int32_t> Subscriptions{256};
+		// What the admin thread hands over to subscribe: the instrument id, plus the venue's book depth,
+		// which lives in the security definition rather than the catalog header the market-data thread
+		// reads the rest from — SecurityID, tick, display factor.
+		struct Subscription
+		{
+			int32_t InstrumentId = 0;
+			int32_t MarketDepth = 10;
+		};
+		Tools::ObjectQueue<Subscription> Subscriptions{256};
 
 		// Queue-tracking lifecycle commands from the execution thread, same shape of handoff.
 		Tools::ObjectQueue<Mdp3::QueueTracker::Command> QueueCommands{256};
@@ -320,14 +327,40 @@ public:
 		// Step 3: Open every segment's feeds — log on to the order gateway (then hand it to the serving loop, where nothing waits) and join each channel's market data.
 		for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
 		{
-			marketSegment->MarketSegmentGateway->Connect();
-			if (!marketSegment->MarketSegmentGateway->Logon())
-				throw std::runtime_error("CmeServer: logon failed on segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId));
-			marketSegment->MarketSegmentGateway->SetPartyDetailsListId(_partyDetailsListId);
-			marketSegment->MarketSegmentGateway->SetNonBlocking();
+			// A gateway CME refuses right now — an instance cycling, a session still tearing down — must not
+			// silence the other segments: report it, serve its market data anyway, and leave the session to
+			// the execution thread's reconnect loop, which alternates primary and backup until CME accepts.
+			// Only the venue side is forgiven here; a broken local configuration below still refuses to start.
+			try
+			{
+				marketSegment->MarketSegmentGateway->Connect();
+				if (!marketSegment->MarketSegmentGateway->Logon())
+					throw std::runtime_error("CmeServer: logon failed on segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId));
+				marketSegment->MarketSegmentGateway->SetPartyDetailsListId(_partyDetailsListId);
+				marketSegment->MarketSegmentGateway->SetNonBlocking();
 
-			std::cout << "CmeServer: " << marketSegment->MarketSegmentAllocation.Name << " (segment " << marketSegment->MarketSegmentAllocation.MarketSegmentId
-			          << ") up — gateway session open, core group " << marketSegment->MarketSegmentAllocation.CoreGroupId << "\n";
+				std::cout << "CmeServer: " << marketSegment->MarketSegmentAllocation.Name << " (segment " << marketSegment->MarketSegmentAllocation.MarketSegmentId
+				          << ") up — gateway session open, core group " << marketSegment->MarketSegmentAllocation.CoreGroupId << "\n";
+			}
+			catch (const std::exception& error)
+			{
+				std::cout << "CmeServer: " << marketSegment->MarketSegmentAllocation.Name << " (segment " << marketSegment->MarketSegmentAllocation.MarketSegmentId
+				          << ") gateway did not open (" << error.what() << "); market data still serves, and the execution thread keeps retrying primary and backup.\n";
+				// The transport's message names an address but not whose it is, and the alert manager reads
+				// std::current_exception() rather than its argument — so the segment's identity goes on as a
+				// nested chain (the alert renders it as "... gateway did not open / Caused by: <transport>"),
+				// raised from its own catch so it is the exception in flight when the alert is queued.
+				try
+				{
+					std::throw_with_nested(std::runtime_error("CmeServer: " + marketSegment->MarketSegmentAllocation.Name + " (segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId)
+						+ ") gateway did not open; market data still serves, and the execution thread keeps retrying primary and backup"));
+				}
+				catch (const std::exception& wrapped)
+				{
+					if (Exception)
+						Exception(wrapped);
+				}
+			}
 
 			for (std::unique_ptr<MarketDataChannel>& marketDataChannel : marketSegment->MarketDataChannels)
 			{
@@ -530,7 +563,7 @@ private:
 		_instrumentRouters[static_cast<size_t>(allocateInstrument.InstrumentId)] = std::move(instrumentRouter);
 
 		// Step 5: Hand the market-data subscription to that channel's market-data thread.
-		if (!marketDataChannel->Subscriptions.TryEnqueue(allocateInstrument.InstrumentId))
+		if (!marketDataChannel->Subscriptions.TryEnqueue({allocateInstrument.InstrumentId, secdef.MarketDepth}))
 			throw std::runtime_error("CmeServer: channel " + std::to_string(marketDataChannel->ChannelId)
 				+ " subscriptions are backing up; the market-data thread is not draining them");
 
@@ -678,11 +711,11 @@ private:
 			TryCatch([&]()
 			{
 				// Step 1: Adopt any subscriptions the admin thread handed over, then apply any queue-tracking commands the execution thread did.
-				int32_t instrumentId = 0;
-				while (marketDataChannel.Subscriptions.TryDequeue(instrumentId))
+				typename MarketDataChannel::Subscription subscription{};
+				while (marketDataChannel.Subscriptions.TryDequeue(subscription))
 				{
-					const Data::InstrumentHeader& header = _server->Context().GetInstrument(instrumentId).Header();
-					marketDataChannel.Books.Subscribe(header.ExchangeInstrumentId, instrumentId, header.TickSize, header.DisplayFactor);
+					const Data::InstrumentHeader& header = _server->Context().GetInstrument(subscription.InstrumentId).Header();
+					marketDataChannel.Books.Subscribe(header.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.DisplayFactor, subscription.MarketDepth);
 				}
 				Mdp3::QueueTracker::Command command{};
 				while (marketDataChannel.QueueCommands.TryDequeue(command))
@@ -730,7 +763,7 @@ private:
 		const Tools::Timestamp now = Tools::Timestamp::UtcNow();
 		marketSegment.MassStatusReqId = static_cast<uint64_t>(now.NanosSinceEpoch);   // unique per request; CME echoes it on every report
 		marketSegment.MassStatusDeadline = now + Tools::Duration::FromSeconds(int64_t{5});
-		if (!marketSegment.MarketSegmentGateway->SendOrder(ILink3::NewOrderMassStatusRequest(marketSegment.MassStatusReqId, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location)))
+		if (!marketSegment.MarketSegmentGateway->SendOrder(ILink3::NewOrderMassStatusRequest(marketSegment.MassStatusReqId, marketSegment.MarketSegmentAllocation.MarketSegmentId, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location)))
 			marketSegment.MassStatusReqId = 0;   // the session died again; the next reconnect asks afresh
 	}
 

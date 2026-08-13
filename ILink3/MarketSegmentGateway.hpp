@@ -65,6 +65,9 @@ class BasicMarketSegmentGateway
 	uint32_t _recoverEnd = 0;           // one past the last missed number the recovery must cover
 	uint32_t _batchEnd = 0;             // one past the outstanding batch's last number; 0 = none out
 	uint32_t _reconnectAttempts = 0;    // alternates the primary/backup address across attempts
+	// Report the first failed attempt and then one per this many, plus every success: a gateway CME
+	// holds down for an hour is one condition, not thousands of identical console lines.
+	static constexpr uint32_t LogEveryReconnectAttempts = 30;
 	Tools::Timestamp _nextReconnect;    // earliest the next attempt may run; CME refuses one while it tears the old session down
 	uint64_t _orderRequestIdGeneration = 1;   // the generation of the next order-request id: monotonic, clock-seeded on logon, unique across every order and router on this session
 
@@ -242,7 +245,7 @@ public:
 	uint64_t CancelAllOrders()
 	{
 		const OrderRequestId orderRequestId = NextOrderRequestId(Execution::OrderIdAllocator::NoInstrumentId);
-		return SendOrder(NewOrderMassActionRequest(orderRequestId, _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location)) ? orderRequestId.OrderRequestID : 0;
+		return SendOrder(NewOrderMassActionRequest(orderRequestId, MarketSegmentId(), _ilink3Config.Parties.Operator, _ilink3Config.Parties.Location)) ? orderRequestId.OrderRequestID : 0;
 	}
 
 	// Register the trading parties under a freshly minted id (independent of the session id, so a re-registration never collides with a list CME still holds); only the Order Entry Service Gateway accepts this, trading gateways demand id 0. False on any non-accepting reply.
@@ -380,7 +383,8 @@ public:
 		if (now < _nextReconnect)
 			return false;
 		_nextReconnect = now + Tools::Duration::FromSeconds(int64_t{1});
-		std::cout << "Segment " << _marketSegment.MarketSegmentID << " session down; reconnecting...\n";
+		if (_reconnectAttempts % LogEveryReconnectAttempts == 0)
+			std::cout << "Segment " << _marketSegment.MarketSegmentID << " session down; reconnecting (attempt " << (_reconnectAttempts + 1) << ")...\n";
 		if (!TryReconnect())
 			return false;
 
@@ -424,7 +428,8 @@ private:
 		}
 		catch (const std::exception& error)
 		{
-			std::cout << "Reconnect to " << ip << " failed: " << error.what() << "\n";
+			if (_reconnectAttempts % LogEveryReconnectAttempts == 1)
+				std::cout << "Reconnect to " << ip << " failed: " << error.what() << "\n";
 			MarkConnectionDead();
 			return false;
 		}

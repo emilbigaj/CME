@@ -12,7 +12,7 @@
 // market-data paths need: the SecurityID (names it on the wire), MarketSegmentID (which order
 // gateway), and Channel (which market-data feed).
 
-#include "Instrument.hpp"   // Data::InstrumentHeader128 / FutureHeader / SpreadHeader / ExpiryType
+#include "Instrument.hpp"   // Data::InstrumentHeader128 / FutureHeader / SpreadHeader / MaturityType
 #include "String.hpp"       // Tools::String8
 #include "Timestamp.hpp"    // Tools::Timestamp
 
@@ -38,6 +38,7 @@ struct SecDef
 	Data::InstrumentHeader128 InstrumentHeader128;   // the Future or Spread variant, ready for the catalog (carries the exchange SecurityID as ExchangeInstrumentId)
 	int32_t MarketSegmentID = 0;        // CME tag 1300 — which order-entry gateway to route to
 	int32_t Channel = 0;                // CME tag 1180 — the market-data channel it publishes on
+	int32_t MarketDepth = 10;           // CME tag 264 — how many book levels the venue publishes (its MBP window)
 	int32_t LongLegSecurityID = 0;      // spread only: the buy leg's SecurityID
 	int32_t ShortLegSecurityID = 0;     // spread only: the sell leg's SecurityID
 
@@ -52,9 +53,9 @@ struct SecDef
 	double DisplayFactor() const { return InstrumentHeader128.AsInstrumentHeader().DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
 
 	// The expiry this instrument is filed under: a future's own, a spread's near (long) leg.
-	Tools::Timestamp Expiry() const
+	Tools::Timestamp Maturity() const
 	{
-		return InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Spread ? InstrumentHeader128.AsSpread().LongExpiryDate : InstrumentHeader128.AsFuture().ExpiryDate;
+		return InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Spread ? InstrumentHeader128.AsSpread().LongMaturityDate : InstrumentHeader128.AsFuture().MaturityDate;
 	}
 };
 
@@ -119,8 +120,8 @@ public:
 			return leftHeader.Exchange < rightHeader.Exchange;
 		if (leftHeader.Root != rightHeader.Root)
 			return leftHeader.Root < rightHeader.Root;
-		if (left.Expiry() != right.Expiry())
-			return left.Expiry() < right.Expiry();
+		if (left.Maturity() != right.Maturity())
+			return left.Maturity() < right.Maturity();
 		return left.SecurityID() < right.SecurityID();
 	}
 
@@ -160,6 +161,7 @@ private:
 		int32_t SecurityID = 0;
 		int32_t MarketSegmentID = 0;
 		int32_t Channel = 0;
+		int32_t MarketDepth = 10;
 		std::string Symbol;
 		std::string Exchange;
 		std::string Root;
@@ -169,8 +171,8 @@ private:
 		double LowLimitRaw = 0.0;         // tag 1148, raw
 		double HighLimitRaw = 0.0;        // tag 1149, raw
 		double ReferenceRaw = 0.0;        // tag 1150, raw
-		Tools::Timestamp Expiry{};
-		Data::ExpiryType ExpiryType = Data::ExpiryType::Month;
+		Tools::Timestamp Maturity{};
+		Data::MaturityType MaturityType = Data::MaturityType::Month;
 		std::vector<ParsedLeg> Legs;
 	};
 
@@ -219,8 +221,8 @@ private:
 			return std::nullopt;
 
 		// Step 4: Fall back to the contract month for the expiry if no expiration event was given.
-		if (p.Expiry.NanosSinceEpoch == 0 && maturity.size() >= 6)
-			p.Expiry = Tools::Timestamp(static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(0, 4))), static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(4, 2))), 1);
+		if (p.Maturity.NanosSinceEpoch == 0 && maturity.size() >= 6)
+			p.Maturity = Tools::Timestamp(static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(0, 4))), static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(4, 2))), 1);
 		return p;
 	}
 
@@ -232,6 +234,7 @@ private:
 			case 48:   p.SecurityID = static_cast<int32_t>(ParseInt(value)); break;      // SecurityID
 			case 1300: p.MarketSegmentID = static_cast<int32_t>(ParseInt(value)); break; // MarketSegmentID
 			case 1180: p.Channel = static_cast<int32_t>(ParseInt(value)); break;         // ApplID (channel)
+			case 264:  p.MarketDepth = static_cast<int32_t>(ParseInt(value)); break;     // MarketDepth (the book window)
 			case 55:   p.Symbol.assign(value); break;                                    // Symbol
 			case 207:  p.Exchange.assign(value); break;                                  // SecurityExchange
 			case 6937: p.Root.assign(value); break;                                      // Asset (root)
@@ -245,7 +248,7 @@ private:
 			case 1149: p.HighLimitRaw = ParseDouble(value); break;                       // HighLimitPrice (raw)
 			case 1150: p.ReferenceRaw = ParseDouble(value); break;                       // TradingReferencePrice (raw)
 			case 865:  currentEventType = static_cast<int32_t>(ParseInt(value)); break;  // EventType
-			case 1145: if (currentEventType == 7) p.Expiry = ParseEventTime(value); break;  // EventTime -> expiry
+			case 1145: if (currentEventType == 7) p.Maturity = ParseEventTime(value); break;  // EventTime -> expiry
 			case 602:  p.Legs.push_back(ParsedLeg{static_cast<int32_t>(ParseInt(value)), 0, 0}); break;  // LegSecurityID
 			case 624:  if (!p.Legs.empty()) p.Legs.back().Side = static_cast<int32_t>(ParseInt(value)); break;   // LegSide
 			case 623:  if (!p.Legs.empty()) p.Legs.back().Ratio = static_cast<int32_t>(ParseInt(value)); break;  // LegRatioQty
@@ -287,6 +290,7 @@ private:
 	{
 		secDef.MarketSegmentID = p.MarketSegmentID;
 		secDef.Channel = p.Channel;
+		secDef.MarketDepth = p.MarketDepth;
 		secDef.LowLimitPrice = p.LowLimitRaw * p.DisplayFactor;
 		secDef.HighLimitPrice = p.HighLimitRaw * p.DisplayFactor;
 		secDef.ReferencePrice = p.ReferenceRaw * p.DisplayFactor;
@@ -301,8 +305,8 @@ private:
 		Data::FutureHeader& future = secDef.InstrumentHeader128.AsFuture();
 		FillCommon(future.InstrumentHeader, p, Data::InstrumentType::Future);
 		future.Multiplier = p.Multiplier;
-		future.ExpiryDate = p.Expiry;
-		future.ExpiryType = p.ExpiryType;
+		future.MaturityDate = p.Maturity;
+		future.MaturityType = p.MaturityType;
 		return secDef;
 	}
 
@@ -319,8 +323,8 @@ private:
 		spread.Multiplier = p.Multiplier;
 		spread.LongInstrumentId = -1;   // resolved to an allocated instrument later
 		spread.ShortInstrumentId = -1;
-		spread.LongExpiryType = Data::ExpiryType::Month;
-		spread.ShortExpiryType = Data::ExpiryType::Month;
+		spread.LongMaturityType = Data::MaturityType::Month;
+		spread.ShortMaturityType = Data::MaturityType::Month;
 		return secDef;
 	}
 
@@ -346,10 +350,10 @@ private:
 			return;
 
 		Data::SpreadHeader& header = spread.InstrumentHeader128.AsSpread();
-		header.LongExpiryDate = longLeg->InstrumentHeader128.AsFuture().ExpiryDate;
-		header.ShortExpiryDate = shortLeg->InstrumentHeader128.AsFuture().ExpiryDate;
-		header.LongExpiryType = longLeg->InstrumentHeader128.AsFuture().ExpiryType;
-		header.ShortExpiryType = shortLeg->InstrumentHeader128.AsFuture().ExpiryType;
+		header.LongMaturityDate = longLeg->InstrumentHeader128.AsFuture().MaturityDate;
+		header.ShortMaturityDate = shortLeg->InstrumentHeader128.AsFuture().MaturityDate;
+		header.LongMaturityType = longLeg->InstrumentHeader128.AsFuture().MaturityType;
+		header.ShortMaturityType = shortLeg->InstrumentHeader128.AsFuture().MaturityType;
 		AddInstrument(std::move(spread), "");   // spread symbols carry punctuation; look up by SecurityID
 	}
 

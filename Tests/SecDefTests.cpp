@@ -37,7 +37,7 @@ int main(int argc, char** argv)
 		}
 		std::sort(futures.begin(), futures.end(), [](const SecDef::SecDef* a, const SecDef::SecDef* b)
 		{
-			return a->InstrumentHeader128.AsFuture().ExpiryDate.NanosSinceEpoch < b->InstrumentHeader128.AsFuture().ExpiryDate.NanosSinceEpoch;
+			return a->InstrumentHeader128.AsFuture().MaturityDate.NanosSinceEpoch < b->InstrumentHeader128.AsFuture().MaturityDate.NanosSinceEpoch;
 		});
 
 		// Step 3: Show the front few, with the ids and price scale an order needs.
@@ -48,7 +48,7 @@ int main(int argc, char** argv)
 			const Data::FutureHeader& fh = f.InstrumentHeader128.AsFuture();
 			std::cout << "  SecurityID=" << f.SecurityID()
 			          << "  segment=" << f.MarketSegmentID
-			          << "  expiry=" << fh.ExpiryDate.ToDateString()
+			          << "  expiry=" << fh.MaturityDate.ToDateString()
 			          << "  tick=" << fh.InstrumentHeader.TickSize
 			          << "  mult=" << fh.Multiplier
 			          << "  band=[" << f.LowLimitPrice << ", " << f.HighLimitPrice << "]"
@@ -64,8 +64,8 @@ int main(int argc, char** argv)
 				const Data::SpreadHeader& sh = instrument.InstrumentHeader128.AsSpread();
 				std::cout << "\nexample " << root << " calendar spread: SecurityID=" << instrument.SecurityID()
 				          << "  segment=" << instrument.MarketSegmentID
-				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << sh.LongExpiryDate.ToDateString() << ")"
-				          << "  shortLeg=" << instrument.ShortLegSecurityID << " (" << sh.ShortExpiryDate.ToDateString() << ")\n";
+				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << sh.LongMaturityDate.ToDateString() << ")"
+				          << "  shortLeg=" << instrument.ShortLegSecurityID << " (" << sh.ShortMaturityDate.ToDateString() << ")\n";
 				break;
 			}
 		}
