@@ -41,6 +41,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -89,12 +90,20 @@ class BasicCmeServer : public ICmeServer
 		int32_t ChannelId = 0;
 		int32_t MarketDataCore = 0;
 		Mdp3::FeedArbitrator<MdReceiver> IncrementalDataReceiver;   // the arbitrated incremental pair (B when configured)
-		MdReceiver SnapshotDataReceiver;                 // read only while any instrument awaits a snapshot
+		// The recovery feed is joined only while a book needs it: CME's own guidance, and a joined
+		// socket nobody reads fills its buffer and drops from then on. The address is resolved at
+		// start; the market-data thread joins and leaves as books go stale and recover.
+		MdReceiver SnapshotDataReceiver;
+		std::string SnapshotIp;
+		uint16_t SnapshotPort = 0;
 		Mdp3::BookBuilder Books;
 
 		// What the admin thread hands over to subscribe: the instrument id, plus the venue's book depth,
 		// which lives in the security definition rather than the catalog header the market-data thread
 		// reads the rest from — SecurityID, tick, display factor.
+		// How many queued packets one pass folds into a single publish: the adapter's own receive ring depth, so a full ring is one batch.
+		static constexpr int32_t MaxPacketsPerBatch = 64;
+
 		struct Subscription
 		{
 			int32_t InstrumentId = 0;
@@ -194,6 +203,17 @@ public:
 			{
 				OnBusinessMessage(*marketSegment, message);
 			};
+			// A request CME never received: a segment-wide one is raised (a cancel-everything or status reconcile that never happened must not pass silently); an order's goes to its router to be failed.
+			marketSegment->MarketSegmentGateway->RequestNotApplied = [this, marketSegment = marketSegment.get()](uint64_t orderRequestId)
+			{
+				if (orderRequestId == marketSegment->MassActionOrderRequestId)
+					throw std::runtime_error("CmeServer: segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId) + ": the cancel-everything request never reached the exchange (NotApplied); its orders are still working");
+				if (orderRequestId == marketSegment->MassStatusReqId)
+					throw std::runtime_error("CmeServer: segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId) + ": the working-order status request never reached the exchange (NotApplied); its orders are left as they stand");
+				InstrumentRouter* instrumentRouter = GetInstrumentRouter(ILink3::OrderRequestId(orderRequestId).InstrumentId());
+				if (instrumentRouter != nullptr)
+					instrumentRouter->OnRequestNotApplied(orderRequestId);
+			};
 
 			for (size_t channelIndex = 0; channelIndex < marketSegmentAllocation.ChannelIds.size(); ++channelIndex)
 			{
@@ -208,6 +228,10 @@ public:
 				marketDataChannel->Books.OnTrade = [this](const Data::Trade& trade)
 				{
 					_server->OnTrade(trade);
+				};
+				marketDataChannel->Books.OnTradingStatus = [this](const Data::TradingStatusUpdate& tradingStatusUpdate)
+				{
+					_server->OnTradingStatusUpdate(tradingStatusUpdate);
 				};
 
 				// The queue tracker reads the authoritative book (written by this market-data thread, so consistent) and publishes into the server-owned order state.
@@ -321,7 +345,7 @@ public:
 		// Step 1: Start the message-log drain.
 		_cmeLoggerManager.Start();
 
-		// Step 2: Register the trading parties once so every order references the registered id instead of its own definition; 0 (unconfigured or failed) means on-demand mode.
+		// Step 2: Register the trading parties once so every order references the registered id instead of its own definition; a configured service gateway that fails to register raises here and the server does not start. 0 only when unconfigured (on-demand, testing).
 		_partyDetailsListId = RegisterPartyDetails();
 
 		// Step 3: Open every segment's feeds — log on to the order gateway (then hand it to the serving loop, where nothing waits) and join each channel's market data.
@@ -380,7 +404,8 @@ public:
 				const Mdp3::MDP3Config* snapshotFeed = channelConfig->Get("S", "A");
 				if (snapshotFeed == nullptr)
 					throw std::runtime_error("CmeServer: channel " + std::to_string(marketDataChannel->ChannelId) + " has no snapshot feed");
-				marketDataChannel->SnapshotDataReceiver.Join(snapshotFeed->Ip, snapshotFeed->Port, _cmeServerConfig.MarketDataInterfaceIp);
+				marketDataChannel->SnapshotIp = snapshotFeed->Ip;
+				marketDataChannel->SnapshotPort = snapshotFeed->Port;
 
 				std::cout << "CmeServer:   channel " << marketDataChannel->ChannelId << " (" << channelConfig->Label << ") joined " << feed->Id
 				          << " (" << feed->Ip << ":" << feed->Port << ") on core " << marketDataChannel->MarketDataCore << "\n";
@@ -443,34 +468,27 @@ public:
 	}
 
 private:
-	// Register the trading parties on the Order Entry Service Gateway at start-up; returns the id every session references, or 0 (on-demand, a definition per order) when unconfigured or it fails — trading is never blocked on this.
+	// Register the trading parties on the Order Entry Service Gateway at start-up and return the id every session references. Production never trades without it: a failed logon or registration raises and the server does not start. On-demand — a party definition sent before every order — exists only for testing and is chosen explicitly by leaving the service gateway unconfigured; it is never a fallback.
 	uint64_t RegisterPartyDetails()
 	{
-		// Step 1: Not configured means on-demand.
+		// Step 1: Unconfigured is the explicit on-demand choice, a testing mode.
 		const int32_t serviceSegmentId = _ilink3Config.ServiceGatewayMarketSegmentID;
 		if (serviceSegmentId == 0)
+		{
+			std::cout << "CmeServer: no service gateway configured; trading on-demand (testing only).\n";
 			return 0;
+		}
 
-		// Step 2: Open an ephemeral session (no session directory — nothing recoverable flows, and a fresh id per run keeps registrations collision-free), register, and close it.
-		try
-		{
-			ILink3::CmeLogger& logger = _cmeLoggerManager.NewLogger(_ilink3Config.Environment, serviceSegmentId);
-			ILink3::MarketSegmentGateway gateway(_ilink3Config, serviceSegmentId, &logger);
-			gateway.Connect();
-			if (!gateway.Logon())
-			{
-				std::cout << "CmeServer: service-gateway logon failed; trading on-demand.\n";
-				return 0;
-			}
-			const bool registered = gateway.RegisterPartyDetails();
-			gateway.Disconnect();
-			return registered ? gateway.PartyDetailsListId() : 0;
-		}
-		catch (const std::exception& error)
-		{
-			std::cout << "CmeServer: party registration failed (" << error.what() << "); trading on-demand.\n";
-			return 0;
-		}
+		// Step 2: Open an ephemeral session (no session directory — nothing recoverable flows, and a fresh id per run keeps registrations collision-free), register, and close it. Anything that fails here propagates: without registered parties the certified message shape cannot be sent.
+		ILink3::CmeLogger& logger = _cmeLoggerManager.NewLogger(_ilink3Config.Environment, serviceSegmentId);
+		ILink3::MarketSegmentGateway gateway(_ilink3Config, serviceSegmentId, &logger);
+		gateway.Connect();
+		if (!gateway.Logon())
+			throw std::runtime_error("CmeServer: service-gateway logon failed; parties not registered, refusing to trade");
+		if (!gateway.RegisterPartyDetails())
+			throw std::runtime_error("CmeServer: the service gateway refused the party registration; refusing to trade");
+		gateway.Disconnect();
+		return gateway.PartyDetailsListId();
 	}
 
 	// Commit every instrument in the security-definition file; those on a served segment carry its core group, the rest stay catalog-only until their segment is added, and catalog order defines the header ids.
@@ -530,10 +548,10 @@ private:
 			Execution::OrderState copy = state;
 			_server->OnOrderState(copy);
 		};
-		instrumentRouter->Fill = [this](const Execution::Fill& fill)
+		instrumentRouter->Fill = [this](const Execution::OrderState& state, std::span<Execution::Fill> fills)
 		{
-			Execution::Fill copy = fill;
-			_server->OnFill(copy);
+			Execution::OrderState stateCopy = state;
+			_server->OnFill(stateCopy, fills);
 		};
 		instrumentRouter->OrderRejected = [this](const Execution::OrderRejected& rejected, const std::string& text)
 		{
@@ -593,8 +611,7 @@ private:
 			          << spread.LongLegSecurityID << ", " << spread.ShortLegSecurityID << "); leg fills dropped until both are allocated.\n";
 			return;
 		}
-		instrumentRouter.SetSpreadLegs(spread.LongLegSecurityID, longInstrumentId, longLeg->TickSize(), longLeg->DisplayFactor(),
-		                     spread.ShortLegSecurityID, shortInstrumentId, shortLeg->TickSize(), shortLeg->DisplayFactor());
+		instrumentRouter.SetSpreadLegs(spread.LongLegSecurityID, longInstrumentId, longLeg->DisplayFactor(), spread.ShortLegSecurityID, shortInstrumentId, shortLeg->DisplayFactor());
 	}
 
 	// Route a strategy's order target (already risk-checked by the hub) to its instrument's router, pre-arming the queue tracker at the target price on the way — a cancel changes nothing at the price.
@@ -715,24 +732,47 @@ private:
 				while (marketDataChannel.Subscriptions.TryDequeue(subscription))
 				{
 					const Data::InstrumentHeader& header = _server->Context().GetInstrument(subscription.InstrumentId).Header();
-					marketDataChannel.Books.Subscribe(header.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.DisplayFactor, subscription.MarketDepth);
+					marketDataChannel.Books.Subscribe(header.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.DisplayFactor, subscription.MarketDepth, _secdefFile.Instruments()[static_cast<size_t>(header.InstrumentHeaderId)].SecurityGroup);
 				}
 				Mdp3::QueueTracker::Command command{};
 				while (marketDataChannel.QueueCommands.TryDequeue(command))
 					marketDataChannel.Books.Queue.Apply(command);
 
-				// Step 2: One receive; a whole datagram goes to the book builder.
-				const ssize_t n = marketDataChannel.IncrementalDataReceiver.Recv(buffer);
-				if (n > 0)
-					marketDataChannel.Books.OnPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(n)), Tools::Timestamp::UtcNow());
-
-				// Step 3: While any instrument awaits its snapshot, drain the snapshot feed too (else its cyclic data ages out unread in the kernel, harmlessly).
-				while (marketDataChannel.Books.StaleCount() > 0)
+				// Step 2: Drain every datagram the adapter has queued, then publish once. With several packets
+				// in hand every state but the last is already history, and a strategy woken for each would
+				// only react to what the next packet overwrites. The bound keeps a saturated feed publishing.
+				for (int32_t drained = 0; drained < MarketDataChannel::MaxPacketsPerBatch; ++drained)
 				{
-					const ssize_t snapshotBytes = marketDataChannel.SnapshotDataReceiver.Recv(buffer);
-					if (snapshotBytes <= 0)
+					const ssize_t n = marketDataChannel.IncrementalDataReceiver.Recv(buffer);
+					if (n <= 0)
 						break;
-					marketDataChannel.Books.OnSnapshotPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(snapshotBytes)), Tools::Timestamp::UtcNow());
+					marketDataChannel.Books.OnPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(n)), Tools::Timestamp::UtcNow());
+				}
+				marketDataChannel.Books.EndBatch();
+
+				// Step 3: The recovery feed serves only recovery: join it when a book goes stale, drain it
+				// until every book is rebuilt, then leave — a joined socket nobody reads fills its buffer
+				// and drops from then on, and the backlog is stale photos anyway.
+				if (marketDataChannel.Books.StaleCount() > 0)
+				{
+					if (!marketDataChannel.SnapshotDataReceiver.IsOpen())
+					{
+						marketDataChannel.SnapshotDataReceiver.Join(marketDataChannel.SnapshotIp, marketDataChannel.SnapshotPort, _cmeServerConfig.MarketDataInterfaceIp);
+						std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " joined the snapshot feed (recovering "
+						          << marketDataChannel.Books.StaleCount() << " books).\n";
+					}
+					while (marketDataChannel.Books.StaleCount() > 0)
+					{
+						const ssize_t snapshotBytes = marketDataChannel.SnapshotDataReceiver.Recv(buffer);
+						if (snapshotBytes <= 0)
+							break;
+						marketDataChannel.Books.OnSnapshotPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(snapshotBytes)), Tools::Timestamp::UtcNow());
+					}
+				}
+				else if (marketDataChannel.SnapshotDataReceiver.IsOpen())
+				{
+					marketDataChannel.SnapshotDataReceiver.Close();
+					std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " left the snapshot feed (books recovered).\n";
 				}
 			});
 		}

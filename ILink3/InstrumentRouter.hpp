@@ -28,6 +28,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,21 +44,23 @@ class BasicInstrumentRouter
 	int32_t _securityId;                   // CME's id, named on the wire
 	Gateway* _gateway;                     // the session this instrument's orders go out on
 	Schema::TickDivision _tickDivision;          // exact tick<->price conversion for this instrument
+	double _displayFactor;                 // wire price mantissa x 1e-9 x this = the conventional price the server accounts in
 	std::string _senderId;                 // operator id stamped on each order (built once)
 	std::string _location;                 // desk location stamped on each order (built once)
 
 	// ---- spread legs (a spread only; a future never sets these) ----
-	// A spread's fill books to its legs, not to itself, so its router keeps each leg's routing identity:
-	// the SecurityID that names the leg in a trade report, the instrument id its fills carry, and the tick
-	// scale its wire price is in. Long/short are the spread definition's legs; a fill's own LegSide gives
-	// the position direction (selling the spread flips both legs).
+	// A spread's position is on its legs, so its router keeps each leg's routing identity: the SecurityID
+	// that names the leg in a trade report, the instrument id its fills carry, and the price scale its
+	// wire price is in. Long/short are the spread definition's legs; a fill's own LegSide gives the
+	// position direction (selling the spread flips both legs).
+	static constexpr size_t CalendarLegs = 2;   // the legs a one-to-one calendar spread trades
 	bool _isSpread = false;
 	int32_t _longLegSecurityId = 0;
 	int32_t _shortLegSecurityId = 0;
 	int32_t _longLegInstrumentId = -1;
 	int32_t _shortLegInstrumentId = -1;
-	Schema::TickDivision _longLegTickDivision;
-	Schema::TickDivision _shortLegTickDivision;
+	double _longLegDisplayFactor = 1.0;
+	double _shortLegDisplayFactor = 1.0;
 
 	// ---- in-flight requests (owned by the single driving thread) ----
 
@@ -132,13 +136,16 @@ public:
 	// The server events this router publishes; the owner wires them to the server (or a test printer).
 	std::function<void(const Execution::OrderState&)> OrderState;
 	std::function<void(const Execution::OrderRejected&, const std::string&)> OrderRejected;
-	std::function<void(const Execution::Fill&)> Fill;
+	// One trade as one event: the order state it moved to and every fill it produced, in booking order —
+	// the order's own instrument first (a spread's own units and price), then one per leg — so the owner
+	// writes state, filled count and every position under one lock. The owner may stamp the fills.
+	std::function<void(const Execution::OrderState&, std::span<Execution::Fill>)> Fill;
 
 	// Wired by the owner: the last acked order state for a client order id (a fill's durable truth).
 	std::function<Execution::OrderState(uint64_t clientOrderId)> ReadOrderState;
 
 	BasicInstrumentRouter(int32_t instrumentId, int32_t securityId, Gateway* gateway, double tickSize, double displayFactor, const std::string& senderId, const std::string& location)
-		: _instrumentId(instrumentId), _securityId(securityId), _gateway(gateway), _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)), _senderId(senderId), _location(location)
+		: _instrumentId(instrumentId), _securityId(securityId), _gateway(gateway), _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)), _displayFactor(displayFactor), _senderId(senderId), _location(location)
 	{
 	}
 
@@ -147,16 +154,15 @@ public:
 	const Gateway* GatewayUsed() const { return _gateway; }
 
 	// Mark this router as a spread and give it its two legs' routing identity — each leg's SecurityID (named in a trade report's leg group), the allocated instrument id its fills carry, and its tick scale. A future never calls this.
-	void SetSpreadLegs(int32_t longLegSecurityId, int32_t longLegInstrumentId, double longLegTickSize, double longLegDisplayFactor,
-	                   int32_t shortLegSecurityId, int32_t shortLegInstrumentId, double shortLegTickSize, double shortLegDisplayFactor)
+	void SetSpreadLegs(int32_t longLegSecurityId, int32_t longLegInstrumentId, double longLegDisplayFactor, int32_t shortLegSecurityId, int32_t shortLegInstrumentId, double shortLegDisplayFactor)
 	{
 		_isSpread = true;
 		_longLegSecurityId = longLegSecurityId;
 		_longLegInstrumentId = longLegInstrumentId;
-		_longLegTickDivision = Schema::TickDivision::FromDisplayTick(longLegTickSize, longLegDisplayFactor);
+		_longLegDisplayFactor = longLegDisplayFactor;
 		_shortLegSecurityId = shortLegSecurityId;
 		_shortLegInstrumentId = shortLegInstrumentId;
-		_shortLegTickDivision = Schema::TickDivision::FromDisplayTick(shortLegTickSize, shortLegDisplayFactor);
+		_shortLegDisplayFactor = shortLegDisplayFactor;
 	}
 
 	// Route one order intent to CME — one body for create, amend, and cancel. A cancel or replace
@@ -265,21 +271,37 @@ public:
 		});
 	}
 
-	// Reconcile a BusinessReject: CME refused one of our messages, named only by its order-request id — the ring holds the order it belonged to, so there is no ClOrdID to parse (client order id, seq, and profile all come from the ring). A refused new order is done and its state advances to Done, exactly like an ExecutionReportReject; a refused cancel or replace leaves the original working, like an OrderCancelReject. A ref id we no longer hold has no order to attribute it to.
+	// Reconcile a BusinessReject: CME refused one of our messages, named only by its order-request id — the ring holds the order it belonged to (client order id, seq, and profile), so there is no ClOrdID to parse. A ref id we no longer hold has no order to attribute it to.
 	void OnBusinessReject(const BusinessReject& report)
 	{
 		const OrderRequest orderRequest = _orderRequests.Take(report.BusinessRejectRefID);
 		if (orderRequest.IsEmpty())
 			return;
-		const Tools::Timestamp exchangeTimestamp(static_cast<int64_t>(report.SendingTimeEpoch));
-		OnOrderRejected(MakeHeader(orderRequest.ClientOrderId, orderRequest.Seq, exchangeTimestamp), orderRequest.Action, Execution::OrderRejectedSource::Exchange, orderRequest.OrderProfile, ReasonsFromBusinessReject(report.BusinessRejectReason), RejectText(report.BusinessRejectReason, report.Text.ToString()));
+		OnRequestRefused(orderRequest, ReasonsFromBusinessReject(report.BusinessRejectReason), RejectText(report.BusinessRejectReason, report.Text.ToString()), Tools::Timestamp(static_cast<int64_t>(report.SendingTimeEpoch)));
+	}
+
+	// CME never received the request on this id: a NotApplied named the number it rode. The exchange holds nothing for it, so it settles exactly as a refusal would.
+	void OnRequestNotApplied(uint64_t orderRequestId)
+	{
+		const OrderRequest orderRequest = _orderRequests.Take(orderRequestId);
+		if (orderRequest.IsEmpty())
+			return;
+		OnRequestRefused(orderRequest, Reasons(Execution::OrderRejectedReason::ConnectionBroken), "not applied: the request never reached the exchange", Tools::Timestamp::UtcNow());
+	}
+
+	// Settle a request the exchange refused or never received. A refused new order is done and its state advances to Done, exactly like an ExecutionReportReject; a refused cancel or replace leaves the original working, like an OrderCancelReject.
+	void OnRequestRefused(const OrderRequest& orderRequest, Tools::Bitset64 reasons, const std::string& text, Tools::Timestamp exchangeTimestamp)
+	{
+		OnOrderRejected(MakeHeader(orderRequest.ClientOrderId, orderRequest.Seq, exchangeTimestamp), orderRequest.Action, Execution::OrderRejectedSource::Exchange, orderRequest.OrderProfile, reasons, text);
 		if (orderRequest.Action == Execution::OrderTargetAction::Create)
 			OnOrderState(orderRequest.ClientOrderId, orderRequest.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, orderRequest.OrderProfile, 0, exchangeTimestamp, 0);
 	}
 
 	// Reconcile one state-changing report (accept, replace, cancel, trade, or a refused create) into
-	// the single OnOrderState at the tail; an outright trade also emits its fill, a spread trade one
-	// fill per leg, a reject the rejection.
+	// one order state. A trade publishes that state together with every fill it produced as one event
+	// — an outright's one fill; a spread's own fill and then one per leg — so the server writes the
+	// filled count and every position under one lock and no strategy sees one ahead of another. Every
+	// other report publishes the state alone; a reject sends its rejection first.
 	template <typename Report>
 	void OnOrderChanged(const Report& report)
 	{
@@ -300,28 +322,10 @@ public:
 		Execution::OrderStateReason reason = Execution::OrderStateReason::Acked;
 		int32_t quantityFilled = 0;
 
-		if constexpr (std::is_same_v<Report, ExecutionReportTradeOutright>)
+		if constexpr (isTrade)
 		{
-			// The execution itself, priced at the trade (tag 31/32), not at the order.
-			Execution::Fill fill{};
-			fill.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTimestamp);
-			fill.FillType = report.AggressorIndicator == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
-			fill.FillId = report.SideTradeID;   // the exchange's unique per-trade id (tag 1506)
-			fill.OrderProfile = ProfileFrom(report.LastPx.Mantissa, report.LastQty, report.Side);
-			if (Fill)
-				Fill(fill);
-
 			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
-			reason = report.LeavesQty == 0 ? Execution::OrderStateReason::Filled : Execution::OrderStateReason::PartialFill;
-			quantityFilled = SignedQuantity(report.CumQty, report.Side);
-		}
-		else if constexpr (std::is_same_v<Report, ExecutionReportTradeSpread>)
-		{
-			// A spread's position is on its legs, not itself: each NoLegs entry is a real fill in one leg future, emitted with the spread order id re-pointed to the leg (generation kept) and priced in the leg's own scale. The spread order's own state still advances here, by its own CumQty.
-			for (const ExecutionReportTradeSpread_NoLegs& leg : ExecutionReportTradeSpreadGroups::Of(report).NoLegs())
-				OnLegFill(clientOrderId, seq, leg, report.AggressorIndicator, exchangeTimestamp);
-			status = report.LeavesQty == 0 ? Execution::OrderStateStatus::Done : Execution::OrderStateStatus::Active;
-			reason = report.LeavesQty == 0 ? Execution::OrderStateReason::Filled : Execution::OrderStateReason::PartialFill;
+			reason = Execution::OrderStateReason::Fill;   // partial vs complete is the status: Fill+Active, Fill+Done
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportCancel> || std::is_same_v<Report, ExecutionReportElimination>)
@@ -341,7 +345,33 @@ public:
 		else if constexpr (std::is_same_v<Report, ExecutionReportModify>)   // New / Modify: now working at the echoed price/size.
 			quantityFilled = SignedQuantity(report.CumQty, report.Side);
 
-		OnOrderState(clientOrderId, seq, status, reason, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
+		const Execution::OrderState orderState = MakeOrderState(clientOrderId, seq, status, reason, orderProfile, quantityFilled, exchangeTimestamp, report.OrderID);
+
+		if constexpr (std::is_same_v<Report, ExecutionReportTradeOutright>)
+		{
+			// The execution itself, priced at the trade (tag 31/32), not at the order; SideTradeID (tag 1506) is the exchange's unique per-trade id.
+			Execution::Fill fill = MakeFill(MakeHeader(clientOrderId, seq, exchangeTimestamp), report.AggressorIndicator, report.SideTradeID, PriceFrom(report.LastPx.Mantissa, _displayFactor), SignedQuantity(report.LastQty, report.Side));
+			OnFill(orderState, std::span<Execution::Fill>(&fill, 1));
+		}
+		else if constexpr (std::is_same_v<Report, ExecutionReportTradeSpread>)
+		{
+			// A spread execution is one event of several fills in booking order: the spread's own first (its
+			// id, units and price — the volume view; risk lives on the legs), then one real fill per leg future,
+			// booked to the leg (the spread order id re-pointed to the leg, generation kept) at the leg's own
+			// wire price. More legs than a calendar has is an error state, not a bigger array.
+			Execution::Fill fills[1 + CalendarLegs]{};
+			fills[0] = MakeFill(MakeHeader(clientOrderId, seq, exchangeTimestamp), report.AggressorIndicator, report.SideTradeID, PriceFrom(report.LastPx.Mantissa, _displayFactor), SignedQuantity(report.LastQty, report.Side));
+			size_t count = 1;
+			for (const ExecutionReportTradeSpread_NoLegs& leg : ExecutionReportTradeSpreadGroups::Of(report).NoLegs())
+			{
+				if (count > CalendarLegs)
+					throw std::runtime_error("InstrumentRouter: spread " + std::to_string(_securityId) + " traded more than " + std::to_string(CalendarLegs) + " legs");
+				fills[count++] = MakeLegFill(clientOrderId, seq, leg, report.AggressorIndicator, exchangeTimestamp);
+			}
+			OnFill(orderState, std::span<Execution::Fill>(fills, count));
+		}
+		else
+			OnOrderState(orderState);
 	}
 
 	// Reconcile one refused cancel or replace: the order stays working, so only the rejection
@@ -361,26 +391,18 @@ public:
 		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refused, ReasonsFromCmeReject(report.CxlRejReason), RejectText(report.CxlRejReason, report.Text.ToString()));
 	}
 
-	// One leg of a spread execution: a real fill in a leg future. It reuses the spread order id with only the instrument id overwritten, so the fill books to the leg's position while the generation still identifies the originating spread order; price and size are the leg's own, in the leg's tick scale, and the direction is the fill's LegSide (selling the spread sells the long-definition leg).
-	void OnLegFill(Execution::OrderId spreadOrderId, int32_t seq, const ExecutionReportTradeSpread_NoLegs& leg, BooleanFlag aggressor, Tools::Timestamp exchangeTimestamp)
+	// One leg of a spread execution as a real fill in a leg future: the spread order id with only the instrument id overwritten (same slot and generation, so the fill still names the originating spread order), size and direction the fill's own LegSide (selling the spread sells the long-definition leg), price the leg's own straight off the wire. A leg that is not one of this spread's, or one the strategy never allocated, is an error state — the position would have nowhere to book — so it throws rather than vanish.
+	Execution::Fill MakeLegFill(Execution::OrderId spreadOrderId, int32_t seq, const ExecutionReportTradeSpread_NoLegs& leg, BooleanFlag aggressor, Tools::Timestamp exchangeTimestamp) const
 	{
 		const bool isLong = leg.LegSecurityID == _longLegSecurityId;
 		const bool isShort = leg.LegSecurityID == _shortLegSecurityId;
 		const int32_t legInstrumentId = isLong ? _longLegInstrumentId : _shortLegInstrumentId;
-		if ((!isLong && !isShort) || legInstrumentId < 0)   // not one of this spread's legs, or a leg the strategy never allocated
-			return;
+		if ((!isLong && !isShort) || legInstrumentId < 0)
+			throw std::runtime_error("InstrumentRouter: spread " + std::to_string(_securityId) + " traded leg SecurityID " + std::to_string(leg.LegSecurityID) + (isLong || isShort ? ", which the strategy never allocated" : ", which is not one of its legs"));
 
 		Execution::OrderId legOrderId = spreadOrderId;
 		legOrderId.InstrumentId(legInstrumentId);   // same slot + generation, leg instrument
-
-		Execution::Fill fill{};
-		fill.OrderHeader = MakeHeader(legOrderId, seq, exchangeTimestamp);
-		fill.FillType = aggressor == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
-		fill.FillId = leg.LegTradeID;
-		fill.OrderProfile.Ticks = static_cast<int32_t>((isLong ? _longLegTickDivision : _shortLegTickDivision).ToTicks(leg.LegLastPx.Mantissa));
-		fill.OrderProfile.Quantity = SignedQuantity(leg.LegLastQty, leg.LegSide);
-		if (Fill)
-			Fill(fill);
+		return MakeFill(MakeHeader(legOrderId, seq, exchangeTimestamp), aggressor, leg.LegTradeID, PriceFrom(leg.LegLastPx.Mantissa, isLong ? _longLegDisplayFactor : _shortLegDisplayFactor), SignedQuantity(leg.LegLastQty, leg.LegSide));
 	}
 
 	// Settle an order the exchange has confirmed gone, named outside this instrument's own report flow — a mass cancel pulled it. It advances to Done off the state we last acked, so its price, size, filled quantity and exchange id all carry over untouched; only the status moves.
@@ -417,11 +439,11 @@ private:
 		return header;
 	}
 
-	// Publish one order state — revision, profile, status, why it moved, and the exchange order id
-	// locator. The reason is not commentary: the risk ledger retires a slot's reservation on Acked and
-	// releases it on Done, so a state that mislabels an acknowledgement leaves exposure reserved against
-	// an order the exchange has already confirmed.
-	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, Execution::OrderStateReason reason, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId)
+	// One order state — revision, profile, status, why it moved, and the exchange order id locator.
+	// The reason is not commentary: the risk ledger retires a slot's reservation on Acked and releases
+	// it on Done, so a state that mislabels an acknowledgement leaves exposure reserved against an
+	// order the exchange has already confirmed.
+	Execution::OrderState MakeOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, Execution::OrderStateReason reason, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId) const
 	{
 		Execution::OrderState orderState{};
 		orderState.OrderHeader = MakeHeader(clientOrderId, seq, exchangeTimestamp);
@@ -430,8 +452,39 @@ private:
 		orderState.OrderStateReason = reason;
 		orderState.OrderProfile = orderProfile;
 		orderState.QuantityFilled = quantityFilled;
+		return orderState;
+	}
+
+	// Publish one order state that no fill produced, built from its parts.
+	void OnOrderState(uint64_t clientOrderId, int32_t seq, Execution::OrderStateStatus status, Execution::OrderStateReason reason, const Execution::OrderProfile& orderProfile, int32_t quantityFilled, Tools::Timestamp exchangeTimestamp, uint64_t exchangeOrderId)
+	{
+		OnOrderState(MakeOrderState(clientOrderId, seq, status, reason, orderProfile, quantityFilled, exchangeTimestamp, exchangeOrderId));
+	}
+
+	// Publish one order state on its own.
+	void OnOrderState(const Execution::OrderState& orderState)
+	{
 		if (OrderState)
 			OrderState(orderState);
+	}
+
+	// Publish one trade: the order state it moved to with every fill it produced, as one event.
+	void OnFill(const Execution::OrderState& orderState, std::span<Execution::Fill> fills)
+	{
+		if (Fill)
+			Fill(orderState, fills);
+	}
+
+	// One fill: the order it fills, maker or taker by the aggressor flag, the exchange's per-trade id, and the executed price and signed size.
+	static Execution::Fill MakeFill(Execution::OrderHeader header, BooleanFlag aggressor, uint64_t fillId, double price, int32_t quantity)
+	{
+		Execution::Fill fill{};
+		fill.OrderHeader = header;
+		fill.FillType = aggressor == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
+		fill.FillId = fillId;
+		fill.Price = price;
+		fill.Quantity = quantity;
+		return fill;
 	}
 
 	// Publish one order rejection, mirroring the refused target's header, action, and price/size.
@@ -543,6 +596,12 @@ private:
 		orderProfile.Ticks = static_cast<int32_t>(_tickDivision.ToTicks(priceMantissa));
 		orderProfile.Quantity = SignedQuantity(orderQty, side);
 		return orderProfile;
+	}
+
+	// A wire price (nine-decimal mantissa) as the conventional price the server accounts in — exact as the wire has it, never rounded to a trading grid (spread legs are assigned finer than theirs).
+	static double PriceFrom(int64_t priceMantissa, double displayFactor)
+	{
+		return static_cast<double>(priceMantissa) / 1'000'000'000.0 * displayFactor;
 	}
 
 };

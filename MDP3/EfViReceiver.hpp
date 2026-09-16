@@ -73,6 +73,8 @@ public:
 	Tools::Timestamp LastNicTimestamp;
 
 	// Join a multicast group on the interface with the given address; receiving never blocks.
+	bool IsOpen() const { return _open; }
+
 	void Join(const std::string& groupIp, uint16_t port, const std::string& interfaceIp)
 	{
 		// Step 1: The kernel joins the channel; the membership is the delivery driver.

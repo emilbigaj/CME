@@ -40,6 +40,22 @@ enum class Direction : uint8_t
 	Send = 0, Recv = 1,
 };
 
+// The direction as it is written on every log line.
+constexpr std::string_view ToText(Direction direction)
+{
+	return direction == Direction::Send ? "User ==> CME" : "User <== CME";
+}
+
+// Where an environment's logs live, and one connection's directory under it: MSGW_<market segment id>.
+inline std::filesystem::path GetLogsDirectoryPath(ILink3::Environment environment)
+{
+	return GetEnvironmentDirectoryPath(environment) / "Logs";
+}
+inline std::filesystem::path GetLogDirectoryPath(ILink3::Environment environment, int32_t marketSegmentId)
+{
+	return GetLogsDirectoryPath(environment) / ("MSGW_" + std::to_string(marketSegmentId));
+}
+
 // The logger for one connection. The session thread calls Log() (fast side), the drain thread
 // calls Drain() (slow side); a single lock-free queue carries entries between them so neither ever
 // blocks the other. Not copyable or movable — referred to by pointer.
@@ -136,7 +152,7 @@ private:
 		std::string line = "{\"ObjectType\":\"";
 		line += ObjectTypeOf(frame);
 		line += "\",\"Direction\":\"";
-		line += (direction == Direction::Send) ? "User ==> CME" : "User <== CME";
+		line += ToText(direction);
 		line += "\",\"SoftwareTimestamp\":\"";
 		line += Tools::Timestamp(softwareTimestamp).ToString();
 		line += "\",\"NicTimestamp\":";
@@ -191,10 +207,10 @@ private:
 			return;
 		}
 
-		// Step 3: A logon signature's binary control bytes are invalid in text; if any slipped in, dump raw hex instead.
+		// Step 3: A logon signature's binary bytes are invalid in text (below 0x20 or above 0x7F); if any slipped in, dump raw hex instead.
 		for (char c : body)
 		{
-			if (static_cast<unsigned char>(c) < 0x20)
+			if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x80)
 			{
 				AppendRawHex(line, frame);
 				return;
@@ -259,7 +275,7 @@ public:
 	// Create and register a logger for one connection, keyed by its directory; throws on a duplicate, since two loggers would interleave the same file. The directory is derived here rather than passed in — it hangs off the one root every durable path shares, and the environment name comes from the enum via magic_enum, so there is no table to keep in sync.
 	CmeLogger& NewLogger(ILink3::Environment environment, int32_t marketSegmentId)
 	{
-		const std::filesystem::path directory = GetEnvironmentDirectoryPath(environment) / "Logs" / ("MSGW_" + std::to_string(marketSegmentId));
+		const std::filesystem::path directory = GetLogDirectoryPath(environment, marketSegmentId);
 
 		std::lock_guard<std::mutex> lock(_loggersLock);
 		const std::string key = directory.string();

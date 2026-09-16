@@ -2,11 +2,27 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "Cert: ProcessingMessageGapsOver2500",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/alma-linux-10-debug/Cert/ProcessingMessageGapsOver2500",
+            "args": [
+                "/mnt/S/CME/Cert/Config/ILink3.json",
+                "99",
+                "3",
+                "0DEH5"
+            ],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "CMake: build"
+        },
+        {
             "name": "CmeServer NewRelease",
             "type": "lldb",
             "request": "launch",
             "program": "${workspaceFolder}/build/alma-linux-10-debug/Server/CmeServer",
-            "args": ["NewRelease"],
+            "args": [
+                "NewRelease"
+            ],
             "cwd": "${workspaceFolder}",
             "preLaunchTask": "CMake: build"
         },
@@ -15,7 +31,9 @@
             "type": "lldb",
             "request": "launch",
             "program": "${workspaceFolder}/build/alma-linux-10-debug/Server/CmeServer",
-            "args": ["Cert"],
+            "args": [
+                "Cert"
+            ],
             "cwd": "${workspaceFolder}"
         },
         {

@@ -36,6 +36,12 @@ add_subdirectory ("Server")
 # MDP3 receives CME market data (channel configuration, multicast feeds, book building).
 add_subdirectory ("MDP3")
 
+# AuditTrail renders a day's iLink3 wire logs as CME's front-end audit trail CSV (Rule 536.B).
+add_subdirectory ("AuditTrail")
+
 # All test executables (each links the libraries it exercises). Added last so every target above
 # is in scope.
 add_subdirectory ("Tests")
+
+# AutoCert+ certification programs: one executable per portal test, driven live against Cert.
+add_subdirectory ("Cert")

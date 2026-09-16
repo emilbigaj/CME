@@ -61,11 +61,12 @@ int main(int argc, char** argv)
 			const Data::InstrumentHeader& header = instrument.InstrumentHeader128.AsInstrumentHeader();
 			if (header.InstrumentType == Data::InstrumentType::Spread && header.Root.ToString() == root)
 			{
-				const Data::SpreadHeader& sh = instrument.InstrumentHeader128.AsSpread();
+				const Data::LeggedHeader& legged = instrument.InstrumentHeader128.AsLegged();
 				std::cout << "\nexample " << root << " calendar spread: SecurityID=" << instrument.SecurityID()
 				          << "  segment=" << instrument.MarketSegmentID
-				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << sh.LongMaturityDate.ToDateString() << ")"
-				          << "  shortLeg=" << instrument.ShortLegSecurityID << " (" << sh.ShortMaturityDate.ToDateString() << ")\n";
+				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << instrument.LongMaturityDate.ToDateString() << ")"
+				          << "  shortLeg=" << instrument.ShortLegSecurityID << " (" << instrument.ShortMaturityDate.ToDateString() << ")"
+				          << "  legs=" << legged.LegCount << " [header " << legged.Leg0.InstrumentHeaderId << " x" << legged.Leg0.Weight << ", header " << legged.Leg1.InstrumentHeaderId << " x" << legged.Leg1.Weight << "]\n";
 				break;
 			}
 		}

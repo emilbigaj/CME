@@ -29,6 +29,7 @@
 #include <functional>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace Mdp3
@@ -54,6 +55,8 @@ class BookBuilder
 		int32_t MarketDepth = 10;         // the venue's book window (secdef tag 264); levels shifted past it are implicitly gone
 		uint32_t LastRptSeq = 0;          // the instrument's own update sequence (resync anchor)
 		bool Synced = false;              // false until a snapshot has rebuilt this book
+		Tools::String8 SecurityGroup;                                       // CME tag 1151: what a group-scoped status message names
+		Data::TradingStatus TradingStatus = Data::TradingStatus::Unknown;   // last state published; only transitions go out
 	};
 
 	// One level state gathered while an instrument awaits its snapshot: the absolute state a live
@@ -98,14 +101,23 @@ class BookBuilder
 		int32_t BidsCount = 0;
 		int32_t AsksCount = 0;
 		uint64_t TransactTime = 0;
-		bool Dirty = false;
+		bool Dirty = false;       // touched since it was last published
+		bool Committed = false;   // every touch since then closed with an end-of-event flag, so the gathered state is whole
 	};
 
 	std::vector<Instrument> _instruments;   // in subscription order — slots stay stable
 	std::vector<Pending> _pending;          // parallel to _instruments
 	std::vector<Recovery> _recovery;        // parallel to _instruments
-	std::vector<int32_t> _bySecurityId;     // slot numbers sorted by SecurityID, for the hot lookup
-	std::vector<int32_t> _dirty;            // which instruments the current event touched
+	// The subscription gate every packet entry passes through: a fixed-width id array compared in one
+	// pass (two 512-bit compares at this width), so a miss — 99.7% of entries on a busy channel — costs
+	// about a nanosecond and never mispredicts. Empty lanes hold an id no instrument can have.
+	static constexpr int32_t MaxSubscriptions = 32;
+	alignas(64) int32_t _securityIds[MaxSubscriptions];
+	int32_t _slots[MaxSubscriptions];
+	std::vector<int32_t> _dirty;            // which instruments the current batch touched
+	Tools::Timestamp _batchSendingTimestamp;   // the last packet's times, stamped on what the batch publishes
+	Tools::Timestamp _batchNicTimestamp;
+	uint32_t _batchPackets = 0;             // packets walked since the last EndBatch
 
 	// The published tick is assembled here — big enough for a snapshot rebuild on both sides.
 	alignas(Data::MarketByPrice) uint8_t _tickBuffer[static_cast<size_t>(Data::MarketByPrice::SizeOf(MaxLevelsPerEvent, MaxLevelsPerEvent))]{};
@@ -115,9 +127,18 @@ class BookBuilder
 	int32_t _staleCount = 0;
 
 public:
+	// Every gate lane starts holding an id the exchange never issues, so an unsubscribed entry can only ever miss.
+	BookBuilder()
+	{
+		std::fill(_securityIds, _securityIds + MaxSubscriptions, INT32_MIN);
+		std::fill(_slots, _slots + MaxSubscriptions, -1);
+	}
+
 	// Each finished book update and each trade; the owner wires these to the server for broadcast.
 	std::function<void(Data::MarketByPrice&, std::span<uint8_t>)> OnMarketByPrice;
 	std::function<void(const Data::Trade&)> OnTrade;
+	// Each trading-status transition of a subscribed instrument; the owner wires it to the server's OnTradingStatusUpdate.
+	std::function<void(const Data::TradingStatusUpdate&)> OnTradingStatus;
 
 	// Queue positions of our own working orders, fed from the same walk and settled after each book flush.
 	QueueTracker Queue;
@@ -131,27 +152,29 @@ public:
 	uint64_t StaleGathered = 0;     // book changes gathered while awaiting a snapshot, replayed over it
 	uint64_t GapResyncs = 0;        // books resynced because an instrument's update numbers jumped — something it needed never arrived
 	uint64_t BulkDeletes = 0;       // window-edge bulk deletes expanded and applied
-	uint64_t StatusChanges = 0;     // trading-status messages seen (logged, not yet acted on)
+	uint64_t StatusChanges = 0;     // trading-status messages seen (instrument- or group-scoped)
+	uint64_t StatusTransitions = 0; // trading-status transitions actually published
 	uint64_t OverflowResyncs = 0;   // books resynced because one event carried more levels than Pending holds
 	uint64_t CrossedResyncs = 0;    // books resynced because bid and ask crossed — a phantom at the touch, whatever put it there
 
 	// Register an instrument (cold, between packets); slots stay stable so a new subscription never disturbs existing pending events.
-	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor, int32_t marketDepth = 10)
+	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor, int32_t marketDepth = 10, const std::string& securityGroup = "")
 	{
+		if (_instruments.size() == static_cast<size_t>(MaxSubscriptions))
+			throw std::runtime_error("BookBuilder: channel already holds " + std::to_string(MaxSubscriptions) + " subscriptions (raise MaxSubscriptions)");
 		Instrument instrument;
 		instrument.SecurityID = securityId;
 		instrument.InstrumentId = instrumentId;
 		instrument.TickDivider = Schema::TickDivision::FromDisplayTick(tickSize, displayFactor);
 		instrument.MarketDepth = marketDepth;
+		instrument.SecurityGroup = Tools::String8(securityGroup);
 		_instruments.push_back(instrument);
 		++_staleCount;   // stale until its first snapshot
 		_pending.push_back(Pending{});
 		_recovery.push_back(Recovery{});
-		_bySecurityId.push_back(static_cast<int32_t>(_instruments.size()) - 1);
-		std::sort(_bySecurityId.begin(), _bySecurityId.end(), [this](int32_t a, int32_t b)
-		{
-			return _instruments[static_cast<size_t>(a)].SecurityID < _instruments[static_cast<size_t>(b)].SecurityID;
-		});
+		const int32_t slot = static_cast<int32_t>(_instruments.size()) - 1;
+		_securityIds[slot] = securityId;
+		_slots[slot] = slot;
 		_dirty.reserve(_instruments.size());
 	}
 
@@ -173,8 +196,15 @@ public:
 		_lastPacketSeqNum = sequenceNumber;
 		const Tools::Timestamp sendingTimestamp(static_cast<int64_t>(walker.Header().SendingTime));
 
-		// Step 2: Walk the messages; any kind can carry the end-of-event flag, which flushes the changed books and settles the queue tracker.
-		auto endEvent = [&] { Flush(sendingTimestamp, nicTimestamp); Queue.OnEndOfEvent(); };
+		// Step 2: Walk the messages; any kind can carry the end-of-event flag, which commits the books the
+		// event touched. Publishing waits for the packet end so a packet carrying several events on one
+		// instrument yields one tick with the final state: everything in the buffer is already history,
+		// and a strategy woken twice in the same microsecond only wastes the first reaction.
+		auto endEvent = [&]
+		{
+			for (const int32_t slot : _dirty)
+				_pending[static_cast<size_t>(slot)].Committed = true;
+		};
 		MessageView message;
 		while (walker.TryNext(message))
 		{
@@ -226,9 +256,21 @@ public:
 				{
 					const SecurityStatus& status = *message.As<SecurityStatus>();
 					++StatusChanges;
-					if (Get(status.SecurityID) >= 0)
-						std::cout << "BookBuilder: trading status for " << status.SecurityID << ": "
-						          << Mdp3::ToJsonLine(SecurityStatus::TemplateId, message.Body) << "\n";
+					const Data::TradingStatus tradingStatus = ToTradingStatus(status.SecurityTradingStatus);
+					const Tools::Timestamp exchangeTimestamp(static_cast<int64_t>(status.TransactTime));
+
+					// A named instrument governs only itself; a null id governs every subscribed instrument of its group on this channel — which is how the daily pre-open, open and close transitions arrive.
+					if (status.SecurityID != INT32_MAX)
+					{
+						const int32_t slot = Get(status.SecurityID);
+						if (slot >= 0)
+							PublishTradingStatus(slot, tradingStatus, exchangeTimestamp);
+						break;
+					}
+					const Tools::String8 securityGroup(status.SecurityGroup.ToString());
+					for (int32_t slot = 0; slot < static_cast<int32_t>(_instruments.size()); ++slot)
+						if (_instruments[static_cast<size_t>(slot)].SecurityGroup == securityGroup)
+							PublishTradingStatus(slot, tradingStatus, exchangeTimestamp);
 					break;
 				}
 				case MDIncrementalRefreshVolume::TemplateId:
@@ -271,6 +313,25 @@ public:
 					break;   // long-quantity variants (fixed income only) and administrative messages
 			}
 		}
+
+		// Step 3: Nothing is published here. The owner drains every packet the adapter has queued and then
+		// calls EndBatch once, so a burst of packets yields one tick per instrument: every state but the
+		// last is already history by the time it could be read.
+		_batchSendingTimestamp = sendingTimestamp;
+		_batchNicTimestamp = nicTimestamp;
+		++_batchPackets;
+	}
+
+	// Close a batch of packets: publish every committed book once, stamped with the last packet's times,
+	// then settle the queue tracker against the books as they now stand. An instrument still inside an
+	// event that straddles into the next packet is carried, not published — a torn book is worse than a late one.
+	void EndBatch()
+	{
+		if (_batchPackets == 0)
+			return;
+		_batchPackets = 0;
+		Flush(_batchSendingTimestamp, _batchNicTimestamp);
+		Queue.OnEndOfEvent();
 	}
 
 	// How many subscribed instruments still await a snapshot rebuild.
@@ -294,24 +355,13 @@ public:
 	}
 
 private:
-	// The subscription slot for an exchange id, or -1 if not subscribed; binary search over the small sorted index, no hashing.
+	// The subscription slot for an exchange id, or -1 if not subscribed: every lane is compared and the hit selected, no branch and no chase.
 	int32_t Get(int32_t securityId) const
 	{
-		int32_t low = 0;
-		int32_t high = static_cast<int32_t>(_bySecurityId.size()) - 1;
-		while (low <= high)
-		{
-			const int32_t middle = (low + high) / 2;
-			const int32_t slot = _bySecurityId[static_cast<size_t>(middle)];
-			const int32_t at = _instruments[static_cast<size_t>(slot)].SecurityID;
-			if (at == securityId)
-				return slot;
-			if (at < securityId)
-				low = middle + 1;
-			else
-				high = middle - 1;
-		}
-		return -1;
+		int32_t slot = -1;
+		for (int32_t lane = 0; lane < MaxSubscriptions; ++lane)
+			slot = (_securityIds[lane] == securityId) ? _slots[lane] : slot;
+		return slot;
 	}
 
 	// Gather one book-level change into its instrument's pending event state.
@@ -515,6 +565,7 @@ private:
 	void MarkDirty(int32_t slot, Pending& pending, uint64_t transactTime)
 	{
 		pending.TransactTime = transactTime;
+		pending.Committed = false;   // a new touch reopens the instrument until its event closes
 		if (!pending.Dirty)
 		{
 			pending.Dirty = true;
@@ -535,6 +586,36 @@ private:
 		}
 	}
 
+	// The exchange's session states folded to the five a strategy acts on. NoChange(103) is not a state: it marks a message carrying only an event, so the caller keeps what it had.
+	static Data::TradingStatus ToTradingStatus(Mdp3::SecurityTradingStatus securityTradingStatus)
+	{
+		switch (securityTradingStatus)
+		{
+			case Mdp3::SecurityTradingStatus::ReadyToTrade:            return Data::TradingStatus::Open;
+			case Mdp3::SecurityTradingStatus::Close:
+			case Mdp3::SecurityTradingStatus::NotAvailableForTrading:
+			case Mdp3::SecurityTradingStatus::PostClose:               return Data::TradingStatus::Closed;
+			case Mdp3::SecurityTradingStatus::PreOpen:
+			case Mdp3::SecurityTradingStatus::NewPriceIndication:
+			case Mdp3::SecurityTradingStatus::PreCross:
+			case Mdp3::SecurityTradingStatus::Cross:                   return Data::TradingStatus::Auction;
+			case Mdp3::SecurityTradingStatus::TradingHalt:             return Data::TradingStatus::Halted;
+			default:                                                   return Data::TradingStatus::Unknown;
+		}
+	}
+
+	// Publish one slot's trading status, only when it moved: the owner writes a shared-memory byte and a broadcast tick per call, and a strategy waiting on a transition must not wake for a restatement.
+	void PublishTradingStatus(int32_t slot, Data::TradingStatus tradingStatus, Tools::Timestamp exchangeTimestamp)
+	{
+		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+		if (tradingStatus == Data::TradingStatus::Unknown || tradingStatus == instrument.TradingStatus)
+			return;
+		instrument.TradingStatus = tradingStatus;
+		++StatusTransitions;
+		if (OnTradingStatus)
+			OnTradingStatus(Data::TradingStatusUpdate(instrument.InstrumentId, exchangeTimestamp, tradingStatus));
+	}
+
 	// Rebuild one stale instrument's book from its full refresh (snapshot levels plus removals for what it no longer shows), then sync at its update sequence.
 	void RebuildFromSnapshot(const SnapshotFullRefresh& snapshot, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
@@ -545,6 +626,9 @@ private:
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		if (instrument.Synced)
 			return;
+
+		// Step 1b: The photo also states the instrument's session state as of this cycle — the right answer for a late joiner, and free, since the message is already in hand.
+		PublishTradingStatus(slot, ToTradingStatus(snapshot.MDSecurityTradingStatus), sendingTimestamp);
 
 		// Step 2: Gather the snapshot's book levels (the order path's tick scale) per side.
 		Data::Level bidLevels[MaxTickLevels];
@@ -662,13 +746,20 @@ private:
 		instrument.LastRptSeq = 0;
 	}
 
-	// Publish every instrument the finished event touched, then clear the event state.
+	// Publish every touched instrument whose gathered state is whole (its last event closed), then clear
+	// its event state; an instrument mid-event stays dirty for the next packet.
 	void Flush(Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
+		size_t carried = 0;
 		for (const int32_t slot : _dirty)
 		{
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			Pending& pending = _pending[static_cast<size_t>(slot)];
+			if (!pending.Committed)
+			{
+				_dirty[carried++] = slot;
+				continue;
+			}
 
 			// Step 1: Enforce the venue's window. An insert that pushes the bottom level out carries no
 			// delete for it — the shift is the removal — so any merged level past the window is emitted as one.
@@ -687,6 +778,7 @@ private:
 				pending.BidsCount = 0;
 				pending.AsksCount = 0;
 				pending.Dirty = false;
+				pending.Committed = false;
 				continue;
 			}
 
@@ -698,8 +790,9 @@ private:
 			pending.BidsCount = 0;
 			pending.AsksCount = 0;
 			pending.Dirty = false;
+			pending.Committed = false;
 		}
-		_dirty.clear();
+		_dirty.resize(carried);
 	}
 
 	// Fold removals into the pending side for every level the finished event leaves beyond the venue's

@@ -308,15 +308,19 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 {
 	// Step 1: Fill the root block. Optional fields we are not using get their null values.
 	constexpr uint64_t UInt64Null = UINT64_MAX;
+	constexpr char CharNull = '\0';
 	PartyDetailsDefinitionRequest root{};
 	root.PartyDetailsListReqID = partyDetailsListReqId;
 	root.SendingTimeEpoch = sendingTimeEpoch;
 	root.ListUpdateAction = ListUpdAct::Add;
 	root.SeqNum = seqNum;
 
-	//Information required to accept and match the order on the central limit order book 
-	root.SelfMatchPreventionID = parties.SelfMatchPreventionID;
-	root.SelfMatchPreventionInstruction = static_cast<SMPI>(parties.SelfMatchPreventionInstruction);
+	// Information required to accept and match the order on the central limit order book. Self-match
+	// prevention is optional: an id of 0 means none registered for this firm in this environment, and
+	// the instruction goes with it (an instruction without an id is refused).
+	const bool selfMatchPrevention = parties.SelfMatchPreventionID != 0;
+	root.SelfMatchPreventionID = selfMatchPrevention ? parties.SelfMatchPreventionID : UInt64Null;
+	root.SelfMatchPreventionInstruction = selfMatchPrevention ? static_cast<SMPI>(parties.SelfMatchPreventionInstruction) : static_cast<SMPI>(CharNull);
 
 	//Information required to clear the trade 
 	root.CustOrderHandlingInst = static_cast<CustOrdHandlInst>(parties.CustOrderHandlingInst);
@@ -361,18 +365,61 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	return FrameMessage(dst, PartyDetailsDefinitionRequest::TemplateId, PartyDetailsDefinitionRequest::BlockLength, body, pos, 0);
 }
 
-// Build a framed Sequence(506): the heartbeat that keeps the session alive and reports our next outbound sequence number; not signed, no trailing field.
-inline size_t EncodeSequence(uint64_t uuid, uint32_t nextSeqNo, std::span<uint8_t> dst)
+// Build a framed PartyDetailsListRequest(537): ask the Order Entry Service Gateway to report a
+// registered party card back by its id. Per CME's spec the two filter groups are alternatives:
+// naming specific ids means NoRequestingPartyIDs stays EMPTY and NoPartyIDs carries one entry
+// per wanted PartyDetailsListReqID with role 1000 (PartyDetailsDefinition), source 'C'. A
+// sequenced business message; the caller supplies its number and send time.
+inline size_t EncodePartyDetailsListRequest(uint64_t partyDetailsListId, uint64_t partyDetailsListReqId, uint32_t seqNum, uint64_t sendingTimeEpoch, std::span<uint8_t> dst)
+{
+	// Step 1: The fixed root.
+	PartyDetailsListRequest request{};
+	request.PartyDetailsListReqID = partyDetailsListReqId;
+	request.SendingTimeEpoch = sendingTimeEpoch;
+	request.SeqNum = seqNum;
+
+	// Step 2: The one filter entry naming the registered list.
+	PartyDetailsListRequest_NoPartyIDs filter{};
+	filter.PartyID = partyDetailsListId;
+	filter.PartyIDSource = 'C';   // generally accepted market participant identifier
+	filter.PartyRole = 1000;      // PartyDetailsDefinition: the id names a registered card
+
+	// Step 3: Root, the empty requesting group, then the filter group, framed with the root's block length.
+	uint8_t body[64];
+	std::memcpy(body, &request, sizeof(request));
+	size_t pos = sizeof(request);
+	pos += Sbe::WriteGroup<PartyDetailsListRequest_NoRequestingPartyIDs>(body + pos, nullptr, 0);
+	pos += Sbe::WriteGroup(body + pos, &filter, 1);
+	return FrameMessage(dst, PartyDetailsListRequest::TemplateId, PartyDetailsListRequest::BlockLength, body, pos, 0);
+}
+
+// Build a framed Sequence(506): the heartbeat that keeps the session alive and reports our next outbound sequence number; the lapsed flag tells a peer silent past its keep-alive interval that it must answer at once. Not signed, no trailing field.
+inline size_t EncodeSequence(uint64_t uuid, uint32_t nextSeqNo, std::span<uint8_t> dst, KeepAliveLapsed keepAliveLapsed = KeepAliveLapsed::NotLapsed)
 {
 	// Step 1: Fill the small body.
 	Sequence sequence{};
 	sequence.UUID = uuid;
 	sequence.NextSeqNo = nextSeqNo;
 	sequence.FaultToleranceIndicator = FTI::Primary;
-	sequence.KeepAliveIntervalLapsed = KeepAliveLapsed::NotLapsed;
+	sequence.KeepAliveIntervalLapsed = keepAliveLapsed;
 
 	// Step 2: Frame it (no trailing bytes).
 	return FrameMessage(dst, Sequence::TemplateId, Sequence::BlockLength, &sequence, sizeof(sequence), 0);
+}
+
+// Build a framed Terminate(507): close the session's binding on purpose (the UUID and its sequence numbers survive for a later Establish); a graceful close carries error code 0, a protocol-violation close names its code (20 = keep-alive lapsed). Not signed, no trailing field.
+inline size_t EncodeTerminate(uint64_t uuid, const std::string& reason, std::span<uint8_t> dst, uint16_t errorCodes = 0)
+{
+	// Step 1: Fill the small body.
+	Terminate terminate{};
+	terminate.Reason = reason;
+	terminate.UUID = uuid;
+	terminate.RequestTimestamp = RequestTimestampUtcNow();
+	terminate.ErrorCodes = errorCodes;
+	terminate.SplitMsg = static_cast<SplitMsg>(255);   // not present
+
+	// Step 2: Frame it (no trailing bytes).
+	return FrameMessage(dst, Terminate::TemplateId, Terminate::BlockLength, &terminate, sizeof(terminate), 0);
 }
 
 // Build a framed RetransmitRequest(508): ask CME to resend `count` business messages from `fromSeqNo` to recover after a reconnect (both session ids are the current one); not signed, no trailing field.

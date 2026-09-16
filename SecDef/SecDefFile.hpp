@@ -12,7 +12,7 @@
 // market-data paths need: the SecurityID (names it on the wire), MarketSegmentID (which order
 // gateway), and Channel (which market-data feed).
 
-#include "Instrument.hpp"   // Data::InstrumentHeader128 / FutureHeader / SpreadHeader / MaturityType
+#include "Instrument.hpp"   // Data::InstrumentHeader128 / FutureHeader / LeggedHeader
 #include "String.hpp"       // Tools::String8
 #include "Timestamp.hpp"    // Tools::Timestamp
 
@@ -39,8 +39,11 @@ struct SecDef
 	int32_t MarketSegmentID = 0;        // CME tag 1300 — which order-entry gateway to route to
 	int32_t Channel = 0;                // CME tag 1180 — the market-data channel it publishes on
 	int32_t MarketDepth = 10;           // CME tag 264 — how many book levels the venue publishes (its MBP window)
+	std::string SecurityGroup;          // CME tag 1151 — the group a session-wide trading-status message names
 	int32_t LongLegSecurityID = 0;      // spread only: the buy leg's SecurityID
 	int32_t ShortLegSecurityID = 0;     // spread only: the sell leg's SecurityID
+	Tools::Timestamp LongMaturityDate{};    // spread only: the buy leg's expiry (the catalog header names its legs by id, not date)
+	Tools::Timestamp ShortMaturityDate{};   // spread only: the sell leg's expiry
 
 	// Today's price band (conventional prices); an order outside [Low, High] is rejected, the reference the prior settlement.
 	double LowLimitPrice = 0.0;         // tag 1148 — lowest valid order price today
@@ -52,10 +55,12 @@ struct SecDef
 	double TickSize() const { return InstrumentHeader128.AsInstrumentHeader().TickSize; }                  // conventional (display) tick
 	double DisplayFactor() const { return InstrumentHeader128.AsInstrumentHeader().DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
 
-	// The expiry this instrument is filed under: a future's own, a spread's near (long) leg.
+	// The expiry this instrument is filed under: a future's own, a spread's nearer leg.
 	Tools::Timestamp Maturity() const
 	{
-		return InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Spread ? InstrumentHeader128.AsSpread().LongMaturityDate : InstrumentHeader128.AsFuture().MaturityDate;
+		if (InstrumentHeader128.Base.InstrumentType != Data::InstrumentType::Spread)
+			return InstrumentHeader128.AsFuture().MaturityDate;
+		return LongMaturityDate < ShortMaturityDate ? LongMaturityDate : ShortMaturityDate;
 	}
 };
 
@@ -106,6 +111,11 @@ public:
 		file._bySecurityId.clear();
 		for (size_t index = 0; index < file._instruments.size(); ++index)
 			file._bySecurityId[file._instruments[index].SecurityID()] = index;
+
+		// Step 6: A spread's catalog header names its legs by those positions, so link them last.
+		for (SecDef& instrument : file._instruments)
+			if (instrument.InstrumentHeader128.Base.InstrumentType == Data::InstrumentType::Spread)
+				file.LinkSpreadLegs(instrument);
 
 		return file;
 	}
@@ -165,6 +175,7 @@ private:
 		std::string Symbol;
 		std::string Exchange;
 		std::string Root;
+		std::string SecurityGroup;
 		double MinPriceIncrement = 0.0;   // tag 969, in the instrument's raw price units
 		double DisplayFactor = 1.0;       // tag 9787, raw price x this = conventional (display) price
 		double Multiplier = 0.0;
@@ -172,7 +183,6 @@ private:
 		double HighLimitRaw = 0.0;        // tag 1149, raw
 		double ReferenceRaw = 0.0;        // tag 1150, raw
 		Tools::Timestamp Maturity{};
-		Data::MaturityType MaturityType = Data::MaturityType::Month;
 		std::vector<ParsedLeg> Legs;
 	};
 
@@ -238,6 +248,7 @@ private:
 			case 55:   p.Symbol.assign(value); break;                                    // Symbol
 			case 207:  p.Exchange.assign(value); break;                                  // SecurityExchange
 			case 6937: p.Root.assign(value); break;                                      // Asset (root)
+			case 1151: p.SecurityGroup.assign(value); break;                             // SecurityGroup
 			case 167:  securityType.assign(value); break;                                // SecurityType
 			case 762:  subType.assign(value); break;                                     // SecuritySubType
 			case 200:  maturity.assign(value); break;                                    // MaturityMonthYear
@@ -291,6 +302,7 @@ private:
 		secDef.MarketSegmentID = p.MarketSegmentID;
 		secDef.Channel = p.Channel;
 		secDef.MarketDepth = p.MarketDepth;
+		secDef.SecurityGroup = p.SecurityGroup;
 		secDef.LowLimitPrice = p.LowLimitRaw * p.DisplayFactor;
 		secDef.HighLimitPrice = p.HighLimitRaw * p.DisplayFactor;
 		secDef.ReferencePrice = p.ReferenceRaw * p.DisplayFactor;
@@ -302,15 +314,15 @@ private:
 		SecDef secDef;
 		FillLoadedIds(secDef, p);
 
+		// The shared header first: the overlay accessors are guarded by the type it stamps.
+		FillCommon(secDef.InstrumentHeader128.Base, p, Data::InstrumentType::Future);
 		Data::FutureHeader& future = secDef.InstrumentHeader128.AsFuture();
-		FillCommon(future.InstrumentHeader, p, Data::InstrumentType::Future);
 		future.Multiplier = p.Multiplier;
 		future.MaturityDate = p.Maturity;
-		future.MaturityType = p.MaturityType;
 		return secDef;
 	}
 
-	// Build the parts of a spread header known from its own line; its legs' expiries are filled in later.
+	// Build the parts of a spread header known from its own line; its legs are resolved and linked later.
 	static SecDef BuildSpreadShell(const Parsed& p)
 	{
 		SecDef secDef;
@@ -318,13 +330,10 @@ private:
 		secDef.LongLegSecurityID = p.Legs[0].Side == 1 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
 		secDef.ShortLegSecurityID = p.Legs[0].Side == 2 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
 
-		Data::SpreadHeader& spread = secDef.InstrumentHeader128.AsSpread();
-		FillCommon(spread.InstrumentHeader, p, Data::InstrumentType::Spread);
-		spread.Multiplier = p.Multiplier;
-		spread.LongInstrumentId = -1;   // resolved to an allocated instrument later
-		spread.ShortInstrumentId = -1;
-		spread.LongMaturityType = Data::MaturityType::Month;
-		spread.ShortMaturityType = Data::MaturityType::Month;
+		FillCommon(secDef.InstrumentHeader128.Base, p, Data::InstrumentType::Spread);
+		Data::LeggedHeader& legged = secDef.InstrumentHeader128.AsLegged();
+		legged.Multiplier = p.Multiplier;   // vestigial on a spread: the legs carry theirs
+		legged.LegCount = 0;                // the legs are linked once catalog positions are fixed
 		return secDef;
 	}
 
@@ -349,12 +358,21 @@ private:
 		if (longLeg == nullptr || shortLeg == nullptr)
 			return;
 
-		Data::SpreadHeader& header = spread.InstrumentHeader128.AsSpread();
-		header.LongMaturityDate = longLeg->InstrumentHeader128.AsFuture().MaturityDate;
-		header.ShortMaturityDate = shortLeg->InstrumentHeader128.AsFuture().MaturityDate;
-		header.LongMaturityType = longLeg->InstrumentHeader128.AsFuture().MaturityType;
-		header.ShortMaturityType = shortLeg->InstrumentHeader128.AsFuture().MaturityType;
+		spread.LongMaturityDate = longLeg->InstrumentHeader128.AsFuture().MaturityDate;
+		spread.ShortMaturityDate = shortLeg->InstrumentHeader128.AsFuture().MaturityDate;
 		AddInstrument(std::move(spread), "");   // spread symbols carry punctuation; look up by SecurityID
+	}
+
+	// Point a spread's catalog header at its legs' catalog positions, maturity-ascending like the ticker, the bought leg weighted +1 and the sold leg -1.
+	void LinkSpreadLegs(SecDef& spread) const
+	{
+		const Data::LegHeader longLeg{static_cast<int32_t>(_bySecurityId.at(spread.LongLegSecurityID)), 1};
+		const Data::LegHeader shortLeg{static_cast<int32_t>(_bySecurityId.at(spread.ShortLegSecurityID)), -1};
+		const bool longIsNearer = spread.LongMaturityDate <= spread.ShortMaturityDate;
+		Data::LeggedHeader& legged = spread.InstrumentHeader128.AsLegged();
+		legged.LegCount = 2;
+		legged.Leg0 = longIsNearer ? longLeg : shortLeg;
+		legged.Leg1 = longIsNearer ? shortLeg : longLeg;
 	}
 
 	// ---- small parse helpers ----

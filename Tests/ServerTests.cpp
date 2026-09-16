@@ -172,6 +172,9 @@ int main(int argc, char** argv)
 				{
 					const Execution::OrderState& orderState = *reinterpret_cast<const Execution::OrderState*>(message.data());
 					std::cout << "\n-> OrderState: " << orderState.ToString() << std::endl;
+					// A rejection with no exchange order id never left the server: the risk layer refused it — an instrument with no .risklimit file gets zero limits in Realtime.
+					if (orderState.OrderStateReason == Execution::OrderStateReason::Rejected && orderState.ExchangeOrderId == 0)
+						std::cout << "REJECTED BEFORE REACHING CME (server-side): check the instrument's .risklimit file under the server's RiskLimits directory." << std::endl;
 					if (orderState.OrderStateStatus == Execution::OrderStateStatus::Done)
 						done = true;
 					else if (orderState.OrderHeader.Seq >= 1 && !cancelSent)

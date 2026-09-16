@@ -55,6 +55,11 @@ target_link_libraries(Mdp3Dump PRIVATE Mdp3Lib)
 add_executable(Mdp3Book "Mdp3BookTests.cpp")
 target_link_libraries(Mdp3Book PRIVATE Mdp3Lib SecDefLib)
 
+# Live: write a security-definition file from channels' Instrument Replay feeds, in CME's own
+# secdef.dat shape — the Certification environment publishes no file of its own.
+add_executable(Mdp3SecDef "Mdp3SecDefTests.cpp")
+target_link_libraries(Mdp3SecDef PRIVATE Mdp3Lib)
+
 # Machine: kernel-bypass runtime check — initialize TCPDirect and allocate a stack on a
 # Solarflare interface (exercises the driver and license; no traffic).
 add_executable(ZfProbe "ZfProbeTests.cpp")
@@ -73,3 +78,15 @@ target_link_libraries(EfViProbe PRIVATE Mdp3Lib ciul1)
 # kernel bypass, the merged stream checked for continuity.
 add_executable(Mdp3Arb "Mdp3ArbTests.cpp")
 target_link_libraries(Mdp3Arb PRIVATE Mdp3Lib ciul1)
+
+# Live: pipeline hand-off latency — adapter arrival stamp to tick hand-off through the full
+# production receive path, distributions printed per span.
+add_executable(Mdp3Latency "Mdp3LatencyTests.cpp")
+target_link_libraries(Mdp3Latency PRIVATE Mdp3Lib SecDefLib ciul1)
+
+# Offline: the audit trail's rendering of recorded wire-log lines — message type codes, CME's
+# value codes, prices, timestamps, order flows, and the mass action report's decomposition.
+add_executable(AuditTrailTests "AuditTrailTests.cpp")
+target_link_libraries(AuditTrailTests PRIVATE AuditTrailLib)
+
+add_executable(LookupBench "LookupBenchTests.cpp")

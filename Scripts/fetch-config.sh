@@ -23,11 +23,13 @@ set -euo pipefail
 
 environment="${1:-NewRelease}"
 
-# Step 1: Map our environment names onto CME's FTP directory names.
+# Step 1: Map our environment names onto CME's FTP directory names. The secdef universe is
+# shared between New Release and Cert (CME publishes it once, under NRCert; the Cert folder
+# carries only the channel map), so Cert takes its secdef from NRCert too.
 case "$environment" in
-	NewRelease) ftpEnv="NRCert" ;;
-	Cert)       ftpEnv="Cert" ;;
-	Production) ftpEnv="Production" ;;
+	NewRelease) ftpEnv="NRCert";     secdefFtpEnv="NRCert" ;;
+	Cert)       ftpEnv="Cert";       secdefFtpEnv="NRCert" ;;
+	Production) ftpEnv="Production"; secdefFtpEnv="Production" ;;
 	*) echo "usage: fetch-config.sh [NewRelease|Cert|Production]"; exit 2 ;;
 esac
 # Step 2: The week's own directory under the environment's config, unless the caller named one.
@@ -50,7 +52,12 @@ fetchIfNewer()
 	local timeCondition=()
 	[[ -f "$reference" ]] && timeCondition=(-z "$reference")
 
-	curl -sS --fail --max-time 600 -R "${timeCondition[@]}" "$url" -o "$downloadTo"
+	# A failed transfer must abort loudly — with -z, "not modified" is exit 0 and an empty file,
+	# so any nonzero exit is a real error (missing file, network), not a skipped download.
+	if ! curl -sS --fail --max-time 600 -R "${timeCondition[@]}" "$url" -o "$downloadTo"; then
+		echo "ERROR: fetch failed: $url"
+		exit 1
+	fi
 	if [[ ! -s "$downloadTo" ]]; then
 		rm -f "$downloadTo"
 		echo "  unchanged on CME's side: $(basename "$reference") (theirs: $(curl -sI "$url" | grep -i Last-Modified | cut -d' ' -f2-))"
@@ -64,8 +71,8 @@ trap 'rm -rf "$scratch"' EXIT
 
 # Step 3: secdef — the compressed file is the change reference; extract and sanity-check
 # in scratch, then rename the pair into place.
-echo "Checking secdef ($ftpEnv)..."
-if fetchIfNewer "ftp://ftp.cmegroup.com/SBEFix/$ftpEnv/secdef.dat.gz" "$configDir/secdef.dat.gz" "$scratch/secdef.dat.gz"; then
+echo "Checking secdef ($secdefFtpEnv)..."
+if fetchIfNewer "ftp://ftp.cmegroup.com/SBEFix/$secdefFtpEnv/secdef.dat.gz" "$configDir/secdef.dat.gz" "$scratch/secdef.dat.gz"; then
 	gunzip -k "$scratch/secdef.dat.gz"
 	instruments=$(grep -c $'^35=d\x01' "$scratch/secdef.dat" || true)
 	[[ "$instruments" -gt 10000 ]] || { echo "ERROR: secdef.dat looks wrong ($instruments definition lines)"; exit 1; }

@@ -209,7 +209,7 @@ public:
 			{
 				if (level > 0 && IsPriceVisible(order.InstrumentId, order.IsBid != 0, order.Ticks))
 				{
-					order.QueueAhead = Clamp(level - order.OwnQuantity - order.NetBehind, level);
+					order.QueueAhead = Clamp(level - order.OwnQuantity - order.NetBehind, level, order.OwnQuantity);
 					order.Seeded = true;
 				}
 			}
@@ -226,7 +226,7 @@ public:
 
 			// Step 3: The level total bounds the answer from both sides, whatever the mode.
 			if (order.Seeded)
-				order.QueueAhead = Clamp(order.QueueAhead, level);
+				order.QueueAhead = Clamp(order.QueueAhead, level, order.OwnQuantity);
 			order.LastLevelQuantity = level;
 			order.EventTraded = 0;
 			Publish(order);
@@ -313,7 +313,7 @@ private:
 			const bool visible = IsPriceVisible(order.InstrumentId, order.IsBid != 0, order.Ticks);
 			if (level > 0 && visible)
 			{
-				order.QueueAhead = Clamp(level - order.OwnQuantity, level);
+				order.QueueAhead = Clamp(level - order.OwnQuantity, level, order.OwnQuantity);
 				order.Seeded = true;
 			}
 		}
@@ -381,13 +381,18 @@ private:
 		order.Log[order.LogCount++] = LogEntry{orderId, priority, quantityDelta, action};
 	}
 
-	// Keep the answer inside what the level allows: never negative, never more than everything at the level that is not us.
-	static int32_t Clamp(int32_t queueAhead, int32_t levelQuantity)
+	// Keep the answer inside what the level allows: never negative, and never more than everything at
+	// the level that is not us. The level total includes our own resting quantity, so an estimate above
+	// (total minus ours) is provably stale whatever event was missed on the way here — this bound is
+	// what lets the tracker self-repair instead of carrying a phantom queue forever.
+	static int32_t Clamp(int32_t queueAhead, int32_t levelQuantity, int32_t ownQuantity)
 	{
 		if (queueAhead < 0)
 			return 0;
-		const int32_t most = levelQuantity > 0 ? levelQuantity : queueAhead;
-		return queueAhead < most ? queueAhead : most;
+		if (levelQuantity <= 0)
+			return queueAhead;   // the level is out of sight; nothing to bound against
+		const int32_t othersAtLevel = levelQuantity > ownQuantity ? levelQuantity - ownQuantity : 0;
+		return queueAhead < othersAtLevel ? queueAhead : othersAtLevel;
 	}
 
 	// Publish only when the number the strategy sees actually moved.

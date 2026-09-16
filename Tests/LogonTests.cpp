@@ -2,9 +2,11 @@
 // market segment's gateway, and run the two-step logon handshake:
 //   1. Negotiate  -> NegotiationResponse  (identity and signature accepted)
 //   2. Establish  -> EstablishmentAck     (sequenced session is now open)
-// Both messages reuse the same session id and Establish starts the outbound sequence at 1, so
-// every run is a fresh session; it never sends an order, so it cannot trade — safe against New
-// Release while bringing the protocol up.
+// An accepted logon then runs the tail every AutoCert session test ends with: a Sequence
+// exchange proving the binding is live, and a clean Terminate. Both logon messages reuse the
+// same session id and Establish starts the outbound sequence at 1, so every run is a fresh
+// session; it never sends an order, so it cannot trade — safe against New Release while
+// bringing the protocol up.
 //
 //   ILink3Logon <settings.json> [marketSegmentId = 99] [primary | secondary]
 
@@ -111,6 +113,20 @@ int main(int argc, char** argv)
 		int result = 1;
 		ILink3::FramedMessage message{};
 
+		// Receive until the awaited template arrives, printing and skipping anything else (keep-alive Sequences, replays).
+		auto awaitTemplate = [&](uint16_t templateId, const char* label) -> bool
+		{
+			for (int skipped = 0; skipped < 8; ++skipped)
+			{
+				if (!receiveMessage(message))
+					return false;
+				if (message.TemplateId == templateId)
+					return true;
+				std::cout << "(waiting for " << label << ": received template " << message.TemplateId << ", skipping)\n";
+			}
+			return false;
+		};
+
 		// Step 9: Negotiate. Reuse this session id for the Establish that follows.
 		const uint64_t uuid = ILink3::NewUuid();
 		sendMessage(ILink3::EncodeNegotiate(config, uuid, ILink3::RequestTimestampUtcNow(), sendBuffer), "Negotiate(500)");
@@ -130,7 +146,17 @@ int main(int argc, char** argv)
 					{
 						std::cout << "ESTABLISHMENT ACK (session open):\n"
 						          << message.As<ILink3::EstablishmentAck>()->ToString() << "\n";
-						result = 0;
+
+						// Step 10a: The certification tail — Sequence exchange, then a clean Terminate.
+						sendMessage(ILink3::EncodeSequence(uuid, 1, sendBuffer), "Sequence(506)");
+						if (awaitTemplate(ILink3::Sequence::TemplateId, "Sequence"))
+							std::cout << "SEQUENCE (venue heartbeat):\n" << message.As<ILink3::Sequence>()->ToString() << "\n";
+						sendMessage(ILink3::EncodeTerminate(uuid, "normal", sendBuffer), "Terminate(507)");
+						if (awaitTemplate(ILink3::Terminate::TemplateId, "Terminate"))
+						{
+							std::cout << "TERMINATE (session closed cleanly):\n" << message.As<ILink3::Terminate>()->ToString() << "\n";
+							result = 0;
+						}
 					}
 					else if (message.TemplateId == ILink3::EstablishmentReject::TemplateId)
 					{

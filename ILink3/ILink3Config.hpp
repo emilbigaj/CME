@@ -117,7 +117,7 @@ struct TradingSystemConfig
 {
 	Tools::StringN<30> Name = std::string("CelerityMarkets");
 	Tools::StringN<10> Version = std::string("1.0");
-	Tools::StringN<10> Vendor = std::string("Internal");
+	Tools::StringN<10> Vendor = std::string("Celerity");
 
 	// This identity as text.
 	std::string ToString() const

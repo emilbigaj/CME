@@ -111,7 +111,10 @@ int main(int argc, char** argv)
 		{
 			const ssize_t n = receiver.Recv(buffer);
 			if (n > 0)
+			{
 				builder.OnPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(n)), Tools::Timestamp::UtcNow());
+				builder.EndBatch();
+			}
 			while (builder.StaleCount() > 0)
 			{
 				const ssize_t s = snapshotReceiver.Recv(buffer);
