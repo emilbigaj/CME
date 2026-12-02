@@ -18,6 +18,9 @@
 namespace Cert
 {
 
+// The settings file every program reads unless told otherwise.
+inline constexpr const char* DefaultSettingsPath = "/mnt/S/CME/Cert/Config/ILink3.json";
+
 // Print one portal step banner, so console output lines up with the test's numbered steps.
 inline void Step(int number, const char* description)
 {
@@ -33,7 +36,7 @@ using Scenario = int (*)(ILink3::ILink3Config config, int32_t marketSegmentId, I
 inline int RunCertProgram(int argc, char** argv, Scenario scenario)
 {
 	// Step 1: Read the command-line arguments (settings file, which segment, the head start, the rest).
-	const std::string configPath = argc > 1 ? argv[1] : "/mnt/S/CME/Cert/Config/ILink3.json";
+	const std::string configPath = argc > 1 ? argv[1] : DefaultSettingsPath;
 	const int32_t marketSegmentId = argc > 2 ? std::stoi(argv[2]) : 99;
 	const int waitSeconds = argc > 3 ? std::stoi(argv[3]) : 15;
 	std::vector<std::string> extraArgs;

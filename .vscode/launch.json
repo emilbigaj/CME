@@ -13,7 +13,7 @@
                 "0DEH5"
             ],
             "cwd": "${workspaceFolder}",
-            "preLaunchTask": "CMake: build"
+            "preLaunchTask": "Build CertTests"
         },
         {
             "name": "CmeServer NewRelease",
@@ -24,7 +24,7 @@
                 "NewRelease"
             ],
             "cwd": "${workspaceFolder}",
-            "preLaunchTask": "CMake: build"
+            "preLaunchTask": "Build Production"
         },
         {
             "name": "CmeServer Cert",
@@ -34,7 +34,8 @@
             "args": [
                 "Cert"
             ],
-            "cwd": "${workspaceFolder}"
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "Build Production"
         },
         {
             "name": "Debug",

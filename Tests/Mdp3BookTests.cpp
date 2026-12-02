@@ -38,7 +38,7 @@ int main(int argc, char** argv)
 			std::cerr << "SecurityID " << securityId << " not found in secdef.\n";
 			return 1;
 		}
-		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
 		std::cout << "Instrument " << securityId << " on market-data channel " << instrument->Channel
 		          << ", tick " << tickSize << "\n";
 
@@ -97,11 +97,13 @@ int main(int argc, char** argv)
 				lastAsk = ask;
 			}
 		};
-		builder.OnTrade = [&](const Data::Trade& trade)
+		builder.OnTrade = [&](const Data::Trade& trade, std::span<const uint8_t> src)
 		{
 			++trades;
-			std::cout << "TRADE " << trade.Level.Quantity << " @ " << trade.Level.Ticks * tickSize
-			          << (trade.Direction > 0 ? "  (buyer)" : trade.Direction < 0 ? "  (seller)" : "") << "\n";
+			std::cout << "TRADE";
+			for (const Data::Level& level : trade.LevelsAsSpan(src))
+				std::cout << " " << level.Quantity << " @ " << level.Ticks * tickSize;
+			std::cout << (trade.Direction > 0 ? "  (buyer)" : trade.Direction < 0 ? "  (seller)" : "") << "\n";
 		};
 
 		// Step 4: Pump the feed into the builder for the window.

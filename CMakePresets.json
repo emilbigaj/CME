@@ -21,5 +21,71 @@
         "CMAKE_CXX_EXTENSIONS": "OFF"
       }
     }
+  ],
+  "buildPresets": [
+    {
+      "name": "release-Production",
+      "displayName": "Production (release)",
+      "configurePreset": "alma-linux-10-release",
+      "targets": [
+        "Production"
+      ]
+    },
+    {
+      "name": "release-OfflineTests",
+      "displayName": "Offline tests (release)",
+      "configurePreset": "alma-linux-10-release",
+      "targets": [
+        "OfflineTests"
+      ]
+    },
+    {
+      "name": "release-NewReleaseTests",
+      "displayName": "New Release tests (release)",
+      "configurePreset": "alma-linux-10-release",
+      "targets": [
+        "NewReleaseTests"
+      ]
+    },
+    {
+      "name": "release-CertTests",
+      "displayName": "Cert tests (release)",
+      "configurePreset": "alma-linux-10-release",
+      "targets": [
+        "CertTests"
+      ]
+    },
+    {
+      "name": "debug-Production",
+      "displayName": "Production (debug)",
+      "configurePreset": "alma-linux-10-debug",
+      "targets": [
+        "Production"
+      ]
+    },
+    {
+      "name": "debug-OfflineTests",
+      "displayName": "Offline tests (debug)",
+      "configurePreset": "alma-linux-10-debug",
+      "targets": [
+        "OfflineTests"
+      ]
+    },
+    {
+      "name": "debug-NewReleaseTests",
+      "displayName": "New Release tests (debug)",
+      "configurePreset": "alma-linux-10-debug",
+      "targets": [
+        "NewReleaseTests"
+      ]
+    },
+    {
+      "name": "debug-CertTests",
+      "displayName": "Cert tests (debug)",
+      "configurePreset": "alma-linux-10-debug",
+      "targets": [
+        "CertTests"
+      ]
+    }
   ]
 }

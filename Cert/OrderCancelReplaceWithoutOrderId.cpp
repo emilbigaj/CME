@@ -30,7 +30,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 
 	// Steps 3-4: The replace with tag 37 null — the venue finds the order by client order id.
 	Cert::Step(3, "Cancel/Replace WITHOUT OrderID (tag 37 null, quantity 2 -> 3)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, /*exchangeOrderId: not present*/ UINT64_MAX, /*quantity*/ 3, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 13001, config.Parties.Operator, /*orderRequestId*/ 13002, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, /*exchangeOrderId: not present*/ UINT64_MAX, /*quantity*/ 3, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 13001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 13002, config.Parties.Location)))
 		return 1;
 	Cert::Step(4, "processing the Modify (printed when it arrives)");
 	if (!Cert::PollFor(gateway, 10) || gateway.State() != ILink3::SessionState::Established)

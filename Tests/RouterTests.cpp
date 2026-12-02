@@ -41,7 +41,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
 		// Anchor at the daily low limit, not prior settle — CME's dynamic band hugs the last trade, so a
 		// settle-anchored buy rejects (2179) whenever the market has fallen since the file was written.
 		const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice
@@ -74,7 +74,7 @@ int main(int argc, char** argv)
 		ILink3::MarketSegmentGateway gateway(config, marketSegmentId, &logger);
 
 		// Step 3: Build the router for this instrument and print whatever it publishes.
-		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor(), config.Parties.Operator, config.Parties.Location);
+		ILink3::InstrumentRouter router(/*instrumentId*/ 0, securityId, &gateway, tickSize, instrument->DisplayFactor(), config.Parties.AlgoOperatorId, config.Parties.ManualOperatorId, config.Parties.Location);
 		// Stand in for the server's shared order state: capture what the router publishes and hand it back, so it can read the order's existence and exchange id.
 		bool isResting = false;
 		Execution::OrderState lastState{};
@@ -133,7 +133,7 @@ int main(int argc, char** argv)
 			if (isResting && !replaceSent)
 			{
 				Execution::OrderTarget amend = orderTarget;
-				amend.OrderTargetAction = Execution::OrderTargetAction::Amend;
+				amend.OrderTargetAction = Execution::OrderTargetAction::Replace;
 				amend.OrderHeader.Seq = 1;
 				amend.OrderProfile.Ticks = ticks + 1;
 				std::cout << "Routing amend to ticks " << amend.OrderProfile.Ticks << "\n";

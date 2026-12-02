@@ -1,16 +1,17 @@
 #pragma once
 
-// The market segments this machine trades and how each maps onto the hardware. A market
-// segment is the unit everything is organised around — one order-entry gateway, one
-// market-data channel, one shared-memory core group, and the cores its threads pin to — so
-// one segment's whole pipeline (market data, execution, and the strategy beside them) shares
-// one core complex and its cache.
+// The market segments this machine trades: each segment's order-entry gateway, the market-data
+// channels its products publish on, and the shared-memory core group strategies reach it on. A
+// market segment is the unit everything is organised around, so one segment's whole pipeline —
+// market data, execution, and the strategy beside them — runs inside one core group.
 //
-// The mapping is a property of the machine, not the environment — the same segment layout
-// serves New Release and Production — so each environment keeps an identical copy beside its
-// server settings (/mnt/S/CME/<Environment>/Config/MarketSegmentAllocations.json), referenced from there.
-
+// The cores belong to the core group, not to this file: the hub loads them from
+// <server>/CoreGroups/<Name>.coregroup (Provider::CoreGroup, shared with the C# strategies), and a
+// segment's Name is its core group's name, one to one. This file is the CME part only — which
+// gateway and which channels — kept beside the environment's server settings
+// (/mnt/S/CME/<Environment>/Config/MarketSegmentAllocations.json).
 #include "Json.hpp"
+#include "Allocate.hpp"     // Provider::CoreGroup (the cores a core group's threads pin to)
 #include "LowLatency.hpp"   // Tools::LowLatency (the machine's core topology)
 
 #include <algorithm>
@@ -25,22 +26,16 @@
 namespace Server
 {
 
-// One market segment: its name, the venue identities it joins, and the machine resources it
-// owns.
+// One market segment: its core group's name, the venue identities it joins, and the core group it runs in.
 struct MarketSegmentAllocation
 {
-	std::string Name;                          // what this segment is called, e.g. "S&P 500"
+	std::string Name;                          // its core group's name, e.g. "SandP500" — the .coregroup file holding its cores
 	int32_t MarketSegmentId = 0;               // the order-entry gateway (iLink3 market segment)
 	// Every market-data channel this segment's products publish on. One segment can span several — CME
 	// splits segment 68's equity futures across channels 318 and 342 — so each gets its own receiver and
 	// its own thread, and one quiet channel never holds up another.
 	std::vector<int32_t> ChannelIds;
-	int32_t CoreGroupId = 0;                   // the shared-memory channel strategies reach it on (1..7)
-	// The cores its threads pin to, and the order they are named in is the order they sit on the core complex:
-	// the execution thread on the group's first core, then one market-data thread per channel above. A segment
-	// stays inside one core complex so its books, its gateway, and the strategy between them share one cache.
-	int32_t ExecutionCore = 0;                 // the core its execution thread (gateway owner) pins to
-	std::vector<int32_t> MarketDataCores;      // one core per channel above, in the same order
+	int32_t CoreGroupId = 0;                   // the shared-memory channel strategies reach it on (1..7); the hub needs it before it loads the .coregroup files
 
 	std::string ToString() const
 	{
@@ -54,43 +49,46 @@ struct MarketSegmentAllocation
 			"Name", &T::Name,
 			"MarketSegmentId", &T::MarketSegmentId,
 			"ChannelIds", &T::ChannelIds,
-			"CoreGroupId", &T::CoreGroupId,
-			"ExecutionCore", &T::ExecutionCore,
-			"MarketDataCores", &T::MarketDataCores);
+			"CoreGroupId", &T::CoreGroupId);
 	};
 };
 
-// The full segment list, loaded from its own settings file.
-struct MarketSegmentAllocations
+// The cores one segment's threads pin to, read from its core group: the execution thread on the group's
+// server core, then one market-data thread per channel — the group's market-data core, and its reserved
+// core when the segment has a second channel.
+struct SegmentCores
 {
-	std::vector<MarketSegmentAllocation> Segments;
+	int32_t ExecutionCore = -1;
+	std::vector<int32_t> MarketDataCores;   // one per channel, in the allocation's channel order
 
-	// Check every segment is fully specified and the core groups are distinct and in range.
-	void Validate() const
+	// The segment's cores from the core group the hub loaded at its id; throws when the group is missing, named for another segment, or short of a core.
+	static SegmentCores From(const MarketSegmentAllocation& segment, const Provider::CoreGroup& coreGroup)
 	{
-		// Step 1: There must be at least one segment.
-		if (Segments.empty())
-			throw std::invalid_argument("MarketSegments: at least one segment is required");
+		// Step 1: The row at the segment's id must be its own group — the name is the one-to-one link.
+		if (coreGroup.CoreGroupId != segment.CoreGroupId || coreGroup.CoreGroupName.ToString() != segment.Name)
+			throw std::invalid_argument("MarketSegments: segment " + segment.Name + " needs CoreGroups/" + segment.Name + ".coregroup with CoreGroupId " + std::to_string(segment.CoreGroupId)
+				+ " (the hub has \"" + coreGroup.CoreGroupName.ToString() + "\" with id " + std::to_string(coreGroup.CoreGroupId) + " there)");
 
-		// Step 2: Each fully specified, one market-data core per channel, core groups distinct and in range.
-		for (const MarketSegmentAllocation& segment : Segments)
-		{
-			if (segment.Name.empty())
-				throw std::invalid_argument("MarketSegments: a segment needs a Name");
-			if (segment.MarketSegmentId <= 0 || segment.ChannelIds.empty())
-				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentId and at least one ChannelId");
-			if (segment.ChannelIds.size() != segment.MarketDataCores.size())
-				throw std::invalid_argument("MarketSegments: segment " + segment.Name + " needs one MarketDataCore per ChannelId");
-			if (segment.CoreGroupId < 1 || segment.CoreGroupId > 7)
-				throw std::invalid_argument("MarketSegments: CoreGroupId must be 1..7 (0 is admin)");
-			for (const MarketSegmentAllocation& other : Segments)
-				if (&other != &segment && other.CoreGroupId == segment.CoreGroupId)
-					throw std::invalid_argument("MarketSegments: CoreGroupId " + std::to_string(segment.CoreGroupId) + " used twice");
-		}
+		// Step 2: A core group carries two market-data cores at most: its own, and its reserved core for a second channel.
+		const int32_t marketDataCoreIds[] = {coreGroup.MarketDataCoreId, coreGroup.ReservedCoreId};
+		if (segment.ChannelIds.size() > std::size(marketDataCoreIds))
+			throw std::invalid_argument("MarketSegments: segment " + segment.Name + " has " + std::to_string(segment.ChannelIds.size()) + " channels; a core group has market-data cores for two");
 
-		// Step 3: No core is driven by two threads — two service threads sharing one core is not a slowdown, it is a stall.
+		// Step 3: Every thread needs a core.
+		SegmentCores cores;
+		cores.ExecutionCore = coreGroup.ServerCoreId;
+		cores.MarketDataCores.assign(marketDataCoreIds, marketDataCoreIds + segment.ChannelIds.size());
+		if (cores.ExecutionCore < 0 || std::find_if(cores.MarketDataCores.begin(), cores.MarketDataCores.end(), [](int32_t core) { return core < 0; }) != cores.MarketDataCores.end())
+			throw std::invalid_argument("MarketSegments: core group " + segment.Name + " needs a ServerCoreId and a market-data core per channel (MarketDataCoreId, then ReservedCoreId)");
+		return cores;
+	}
+
+	// Check the segments' threads together: no core driven twice, and each segment inside one core complex.
+	static void Validate(const std::vector<MarketSegmentAllocation>& segments, const std::vector<SegmentCores>& segmentCores)
+	{
+		// Step 1: No core is driven by two threads — two service threads sharing one core is not a slowdown, it is a stall.
 		std::vector<int32_t> cores;
-		for (const MarketSegmentAllocation& segment : Segments)
+		for (const SegmentCores& segment : segmentCores)
 		{
 			cores.insert(cores.end(), segment.MarketDataCores.begin(), segment.MarketDataCores.end());
 			cores.push_back(segment.ExecutionCore);
@@ -99,18 +97,46 @@ struct MarketSegmentAllocations
 		if (std::adjacent_find(cores.begin(), cores.end()) != cores.end())
 			throw std::invalid_argument("MarketSegments: core " + std::to_string(*std::adjacent_find(cores.begin(), cores.end())) + " is allocated to two threads");
 
-		// Step 4: Every one of a segment's threads on one core complex. Split across two, each book its
+		// Step 2: Every one of a segment's threads on one core complex. Split across two, each book its
 		// market-data thread writes and each order its execution thread reads crosses the interconnect
 		// instead of staying in the cache they share — a cost that never shows up as an error, only as latency.
-		for (const MarketSegmentAllocation& segment : Segments)
+		for (size_t index = 0; index < segments.size(); ++index)
 		{
-			const std::vector<int32_t> coreComplex = Tools::LowLatency::GetCoresSharingLastLevelCache(segment.ExecutionCore);
+			const std::vector<int32_t> coreComplex = Tools::LowLatency::GetCoresSharingLastLevelCache(segmentCores[index].ExecutionCore);
 			if (coreComplex.empty())
 				continue;   // this kernel publishes no cache topology; there is nothing to check against
-			for (int32_t marketDataCore : segment.MarketDataCores)
+			for (int32_t marketDataCore : segmentCores[index].MarketDataCores)
 				if (std::find(coreComplex.begin(), coreComplex.end(), marketDataCore) == coreComplex.end())
-					throw std::invalid_argument("MarketSegments: segment " + segment.Name + " runs its execution thread on core " + std::to_string(segment.ExecutionCore)
+					throw std::invalid_argument("MarketSegments: segment " + segments[index].Name + " runs its execution thread on core " + std::to_string(segmentCores[index].ExecutionCore)
 						+ " and a market-data thread on core " + std::to_string(marketDataCore) + ", which share no cache; keep a segment on one core complex");
+		}
+	}
+};
+
+// The full segment list, loaded from its own settings file.
+struct MarketSegmentAllocations
+{
+	std::vector<MarketSegmentAllocation> Segments;
+
+	// Check every segment is fully specified and the core groups are distinct and in range (their cores are checked against the hub's core groups, SegmentCores).
+	void Validate() const
+	{
+		// Step 1: There must be at least one segment.
+		if (Segments.empty())
+			throw std::invalid_argument("MarketSegments: at least one segment is required");
+
+		// Step 2: Each fully specified, core groups distinct and in range.
+		for (const MarketSegmentAllocation& segment : Segments)
+		{
+			if (segment.Name.empty())
+				throw std::invalid_argument("MarketSegments: a segment needs a Name (its core group's name)");
+			if (segment.MarketSegmentId <= 0 || segment.ChannelIds.empty())
+				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentId and at least one ChannelId");
+			if (segment.CoreGroupId < 1 || segment.CoreGroupId > 7)
+				throw std::invalid_argument("MarketSegments: CoreGroupId must be 1..7 (0 is admin)");
+			for (const MarketSegmentAllocation& other : Segments)
+				if (&other != &segment && (other.CoreGroupId == segment.CoreGroupId || other.Name == segment.Name))
+					throw std::invalid_argument("MarketSegments: core group " + segment.Name + " (id " + std::to_string(segment.CoreGroupId) + ") used twice");
 		}
 	}
 

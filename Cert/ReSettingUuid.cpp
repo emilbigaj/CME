@@ -52,7 +52,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 		if (!staged.Logon())
 			return 1;
 		for (uint64_t massStatusReqId = 1; massStatusReqId <= 2; ++massStatusReqId)
-			if (!staged.SendOrder(ILink3::NewOrderMassStatusRequest(massStatusReqId, marketSegmentId, config.Parties.Operator, config.Parties.Location)))
+			if (!staged.SendOrder(ILink3::NewOrderMassStatusRequest(massStatusReqId, marketSegmentId, config.Parties.AlgoOperatorId, config.Parties.Location)))
 				return 1;
 		PollFor(staged, 2);
 		staged.Disconnect("staging an out-of-sync session");
@@ -76,7 +76,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 		if (resumed.Logon())
 		{
 			std::cout << "The venue bound the rewound session; sending a message on the consumed number to draw its Terminate...\n";
-			resumed.SendOrder(ILink3::NewOrderMassStatusRequest(/*massStatusReqId*/ 3, marketSegmentId, config.Parties.Operator, config.Parties.Location));
+			resumed.SendOrder(ILink3::NewOrderMassStatusRequest(/*massStatusReqId*/ 3, marketSegmentId, config.Parties.AlgoOperatorId, config.Parties.Location));
 			PollFor(resumed, 10);
 			if (resumed.State() != ILink3::SessionState::Disconnected)
 			{

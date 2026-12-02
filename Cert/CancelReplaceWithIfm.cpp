@@ -39,14 +39,14 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 
 	// Steps 4-6: Increase the total; IFM keeps the booked fill counted against it. The venue partially fills again.
 	Cert::Step(4, "replace increasing the quantity (101 -> 111; steps 5-6 print as the venue drives them)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 111, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 7001, config.Parties.Operator, /*orderRequestId*/ 7002, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 111, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 7001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 7002, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 20))
 		return 1;
 
 	// Steps 7-9: Decrease by 2; the venue completes the fill and rejects the replace that lost the race.
 	Cert::Step(7, "replace decreasing the quantity by 2 (111 -> 109; steps 8-9 — Filled, then the Cancel Replace Reject — print as they arrive)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 109, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 7001, config.Parties.Operator, /*orderRequestId*/ 7003, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 109, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 7001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 7003, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 30) || gateway.State() != ILink3::SessionState::Established)
 		return 1;

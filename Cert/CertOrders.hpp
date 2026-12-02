@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,19 +26,6 @@
 
 namespace Cert
 {
-
-// The staged weekly secdef for this environment: the newest week directory holding one.
-inline std::filesystem::path FindSecdefPath(const ILink3::ILink3Config& config)
-{
-	const std::filesystem::path configDirectory = ILink3::GetEnvironmentDirectoryPath(config.Environment) / "Config";
-	std::filesystem::path newest;
-	for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(configDirectory))
-		if (entry.is_directory() && std::filesystem::exists(entry.path() / "secdef.dat") && (newest.empty() || newest.filename().string() < entry.path().filename().string()))
-			newest = entry.path();
-	if (newest.empty())
-		throw std::runtime_error("CertOrders: no staged week with a secdef.dat under " + configDirectory.string());
-	return newest / "secdef.dat";
-}
 
 // One instrument ready to trade: its identity plus a limit price resting inside today's band.
 struct RestingInstrument
@@ -50,6 +38,8 @@ struct RestingInstrument
 	int64_t MarketableMantissa = 0;   // the wire price of a MARKETABLE buy — the daily high limit, crossing whatever the engine's book shows
 	int64_t MarketableSellMantissa = 0;   // the wire price of a MARKETABLE sell — the daily low limit, crossing any resting bid
 	int64_t TickMantissa = 0;         // one tick in the same wire units, for the price-changing tests
+	int32_t Channel = 0;              // the market-data channel carrying it, for a live look at its band and book
+	double DisplayFactor = 1.0;       // display price = Globex wire price x this
 };
 
 // Look the portal-locked contract up (exchange symbol, or SecurityID when all digits) and price a
@@ -65,7 +55,7 @@ inline RestingInstrument FindRestingInstrument(const std::filesystem::path& secd
 		throw std::runtime_error("CertOrders: instrument '" + symbolOrId + "' not in " + secdefPath.string());
 
 	// Step 2: Price just above the daily low limit and convert to the wire's PRICE9 mantissa.
-	const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
+	const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
 	const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice : (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 	RestingInstrument resting;
 	resting.SecurityId = instrument->SecurityID();
@@ -79,6 +69,8 @@ inline RestingInstrument FindRestingInstrument(const std::filesystem::path& secd
 	const double marketableSell = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice : instrument->ReferencePrice;
 	resting.MarketableSellMantissa = std::llround(marketableSell / instrument->DisplayFactor()) * 1'000'000'000LL;
 	resting.TickMantissa = std::llround(tickSize / instrument->DisplayFactor() * 1'000'000'000.0);
+	resting.Channel = instrument->Channel;
+	resting.DisplayFactor = instrument->DisplayFactor();
 	std::cout << "Instrument " << symbolOrId << " (SecurityID " << resting.SecurityId << ") on segment " << resting.MarketSegmentId
 	          << ": resting buy at " << resting.PriceDisplay << ", marketable buy at " << marketable << " (band [" << instrument->LowLimitPrice << ", " << instrument->HighLimitPrice << "])\n";
 	return resting;
@@ -94,7 +86,7 @@ inline bool BeginOrderTest(ILink3::ILink3Config& config, const std::vector<std::
 		return false;
 	}
 	config.KeepAliveIntervalMs = keepAliveMs;
-	instrument = FindRestingInstrument(FindSecdefPath(config), extraArgs[0]);
+	instrument = FindRestingInstrument(ILink3::FindNewestSecDefPath(config.Environment), extraArgs[0]);
 	std::cout << "Waiting " << waitSeconds << "s (START TEST must already be clicked)...\n";
 	std::this_thread::sleep_for(std::chrono::seconds(waitSeconds));
 	return true;
@@ -117,23 +109,49 @@ inline uint64_t RegisterParties(const ILink3::ILink3Config& config, ILink3::CmeL
 	return partyDetailsListId;
 }
 
-// Prints every business reply as evidence and remembers the venue's order id from each New Order
-// acknowledgment, for the tests that then modify or cancel by tag 37.
+// Prints every business reply as evidence, counts them by kind, and remembers the venue's order id
+// from each New Order acknowledgment, for the tests that then modify or cancel by tag 37.
 struct ReportPrinter
 {
 	uint64_t LastOrderId = 0;
 	int FillCount = 0;           // trade reports seen (outright, spread, and spread leg), the signal a gap scenario is watching for
 	int ReplayedFillCount = 0;   // outright fills that came back in a retransmission: proof a gap was recovered, whatever the session state between polls
+	std::map<uint16_t, int> ReceivedByTemplateId;   // how many of each report kind have arrived, for a scenario waiting on a particular one
+	std::map<std::string, int> FillsByClientOrderId;             // how many outright or spread fills each order has had, for a scenario watching one order among several
+	std::map<std::string, uint32_t> LeavesQtyByClientOrderId;    // what each order's last outright or spread fill left working: non-zero means partially filled and still resting
+
+	// How many fills an order has had, and what its last one left working.
+	int FillsOf(uint64_t clientOrderId) const { const auto fills = FillsByClientOrderId.find(std::to_string(clientOrderId)); return fills == FillsByClientOrderId.end() ? 0 : fills->second; }
+	uint32_t LeavesQtyOf(uint64_t clientOrderId) const { const auto leaves = LeavesQtyByClientOrderId.find(std::to_string(clientOrderId)); return leaves == LeavesQtyByClientOrderId.end() ? 0 : leaves->second; }
+
+	// How many reports of one kind have arrived.
+	int Received(uint16_t templateId) const
+	{
+		const auto count = ReceivedByTemplateId.find(templateId);
+		return count == ReceivedByTemplateId.end() ? 0 : count->second;
+	}
+
+	// One more fill for an order, and what it left working.
+	void RecordFill(const std::string& clientOrderId, uint32_t leavesQty)
+	{
+		++FillsByClientOrderId[clientOrderId];
+		LeavesQtyByClientOrderId[clientOrderId] = leavesQty;
+	}
 
 	void operator()(const ILink3::FramedMessage& message)
 	{
 		std::cout << "CME: " << ILink3::ToObjectType(message.TemplateId) << ": " << ILink3::ToJsonLine(message.TemplateId, message.Body) << "\n";
+		++ReceivedByTemplateId[message.TemplateId];
 		if (message.TemplateId == ILink3::ExecutionReportNew::TemplateId)
 			LastOrderId = message.As<ILink3::ExecutionReportNew>()->OrderID;
 		if (message.TemplateId == ILink3::ExecutionReportTradeOutright::TemplateId || message.TemplateId == ILink3::ExecutionReportTradeSpread::TemplateId || message.TemplateId == ILink3::ExecutionReportTradeSpreadLeg::TemplateId)
 			++FillCount;
 		if (message.TemplateId == ILink3::ExecutionReportTradeOutright::TemplateId && message.As<ILink3::ExecutionReportTradeOutright>()->PossRetransFlag == ILink3::BooleanFlag::True)
 			++ReplayedFillCount;
+		if (message.TemplateId == ILink3::ExecutionReportTradeOutright::TemplateId)
+			RecordFill(message.As<ILink3::ExecutionReportTradeOutright>()->ClOrdID.ToString(), message.As<ILink3::ExecutionReportTradeOutright>()->LeavesQty);
+		if (message.TemplateId == ILink3::ExecutionReportTradeSpread::TemplateId)
+			RecordFill(message.As<ILink3::ExecutionReportTradeSpread>()->ClOrdID.ToString(), message.As<ILink3::ExecutionReportTradeSpread>()->LeavesQty);
 	}
 };
 
@@ -164,15 +182,35 @@ inline bool PollFor(ILink3::MarketSegmentGateway& gateway, int seconds)
 	return true;
 }
 
-// Submit one limit buy for the instrument — resting by default, marketable when the script expects a
-// fill — and give the venue a window to script its response; the client order id doubles as the order request id.
-inline bool SubmitLimit(ILink3::MarketSegmentGateway& gateway, const ILink3::ILink3Config& config, const RestingInstrument& instrument, uint32_t quantity, ILink3::TimeInForce timeInForce, uint64_t clientOrderId, int pollSeconds, bool manual = false, bool marketable = false, ILink3::SideReq side = ILink3::SideReq::Buy)
+// Poll until the condition holds, or the seconds run out; true only when it held (false when the session died or time ran out).
+template <class Condition>
+bool PollUntil(ILink3::MarketSegmentGateway& gateway, int seconds, Condition condition)
 {
-	std::cout << "\nSubmitting " << (marketable ? "marketable" : "resting") << " limit order (clOrdId " << clientOrderId << ", quantity " << quantity << (manual ? ", manual" : "") << ")...\n";
-	const int64_t priceMantissa = !marketable ? instrument.PriceMantissa : side == ILink3::SideReq::Sell ? instrument.MarketableSellMantissa : instrument.MarketableMantissa;
-	if (!gateway.SendOrder(ILink3::NewLimitOrder(instrument.SecurityId, side, quantity, priceMantissa, timeInForce, clientOrderId, config.Parties.Operator, /*partyDetailsListReqId*/ 0, /*orderRequestId*/ clientOrderId, config.Parties.Location, manual)))
+	const int64_t deadline = Tools::Timestamp::UtcNow().NanosSinceEpoch + static_cast<int64_t>(seconds) * 1'000'000'000LL;
+	while (!condition())
+	{
+		if (gateway.State() == ILink3::SessionState::Disconnected || Tools::Timestamp::UtcNow().NanosSinceEpoch >= deadline)
+			return false;
+		gateway.Poll();
+	}
+	return true;
+}
+
+// Submit one limit order at an explicit wire price and give the venue a window to respond; the client order id doubles as the order request id.
+inline bool SubmitLimitAt(ILink3::MarketSegmentGateway& gateway, const ILink3::ILink3Config& config, const RestingInstrument& instrument, ILink3::SideReq side, uint32_t quantity, int64_t priceMantissa, ILink3::TimeInForce timeInForce, uint64_t clientOrderId, int pollSeconds, bool manual = false)
+{
+	std::cout << "\nSubmitting limit " << (side == ILink3::SideReq::Sell ? "sell" : "buy") << " (clOrdId " << clientOrderId << ", quantity " << quantity << ", price " << static_cast<double>(priceMantissa) * 1e-9 * instrument.DisplayFactor << (manual ? ", manual" : "") << ")...\n";
+	if (!gateway.SendOrder(ILink3::NewLimitOrder(instrument.SecurityId, side, quantity, priceMantissa, timeInForce, clientOrderId, manual ? config.Parties.ManualOperatorId : config.Parties.AlgoOperatorId, /*partyDetailsListReqId*/ 0, /*orderRequestId*/ clientOrderId, config.Parties.Location, manual)))
 		return false;
 	return PollFor(gateway, pollSeconds);
+}
+
+// Submit one limit buy for the instrument — resting by default, marketable when the script expects a
+// fill — at the price the instrument's band gives that intent.
+inline bool SubmitLimit(ILink3::MarketSegmentGateway& gateway, const ILink3::ILink3Config& config, const RestingInstrument& instrument, uint32_t quantity, ILink3::TimeInForce timeInForce, uint64_t clientOrderId, int pollSeconds, bool manual = false, bool marketable = false, ILink3::SideReq side = ILink3::SideReq::Buy)
+{
+	const int64_t priceMantissa = !marketable ? instrument.PriceMantissa : side == ILink3::SideReq::Sell ? instrument.MarketableSellMantissa : instrument.MarketableMantissa;
+	return SubmitLimitAt(gateway, config, instrument, side, quantity, priceMantissa, timeInForce, clientOrderId, pollSeconds, manual);
 }
 
 // The shared shape of the gap-and-recovery order tests: log on with pre-registered parties,
@@ -218,15 +256,15 @@ inline int RunOrderGapScenario(ILink3::ILink3Config config, int32_t marketSegmen
 		if (gateway.State() == ILink3::SessionState::Disconnected)
 			return 1;
 		gateway.Poll();
-		if (printer.ReplayedFillCount > 0 && gateway.State() == ILink3::SessionState::Established && !gateway.RecoveryOutstanding())
+		if (printer.ReplayedFillCount > 0 && gateway.State() == ILink3::SessionState::Established && !gateway.IsClientBehindExchangeInboundSeqNum())
 			break;
 		if (Tools::Timestamp::UtcNow().NanosSinceEpoch >= holdDeadline)
 		{
-			std::cout << "Hold over: " << printer.FillCount << " fill(s) arrived, " << printer.ReplayedFillCount << " of them replayed; recovery " << (gateway.RecoveryOutstanding() ? "still" : "not") << " outstanding.\n";
+			std::cout << "Hold over: " << printer.FillCount << " fill(s) arrived, " << printer.ReplayedFillCount << " of them replayed; recovery " << (gateway.IsClientBehindExchangeInboundSeqNum() ? "still" : "not") << " outstanding.\n";
 			break;
 		}
 	}
-	if (gateway.State() != ILink3::SessionState::Established || gateway.RecoveryOutstanding())
+	if (gateway.State() != ILink3::SessionState::Established || gateway.IsClientBehindExchangeInboundSeqNum())
 	{
 		std::cout << "Session did not resolve the gap (state not Established or recovery still outstanding).\n";
 		return 1;

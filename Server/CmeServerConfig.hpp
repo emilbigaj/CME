@@ -11,7 +11,7 @@
 // /mnt/S/CME/<Environment>/Config/CmeServer.json.
 
 #include "ILink3Config.hpp"          // ILink3::Environment, ILink3::GetEnvironmentDirectoryPath
-#include "MarketSegmentAllocation.hpp"   // which segments this machine runs, and on which cores
+#include "MarketSegmentAllocation.hpp"   // which segments this machine runs, and in which core groups
 #include "SecDefFile.hpp"                // the instrument universe the catalog is sized from
 #include "Json.hpp"
 #include "Server.hpp"                    // Provider::Server::DefaultServerHeader, Provider::ServerContext
@@ -24,9 +24,22 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace Server
 {
+
+// The span of one CME trade date: from 17:00 America/Chicago on the calendar day before it to 17:00 on
+// the day itself — the Globex trading day named by that date, daylight saving handled by the zone.
+inline std::pair<Tools::Timestamp, Tools::Timestamp> CmeTradeDateWindow(Tools::Timestamp tradeDate)
+{
+	static const std::chrono::time_zone* timeZone = std::chrono::locate_zone("America/Chicago");
+	const std::chrono::local_days day{std::chrono::floor<std::chrono::days>(tradeDate.ToChrono()).time_since_epoch()};
+	const std::chrono::local_seconds close = day + std::chrono::hours{17};
+	return {Tools::Timestamp::FromChrono(timeZone->to_sys(close - std::chrono::days{1})), Tools::Timestamp::FromChrono(timeZone->to_sys(close))};
+}
 
 // The open of the CME trading week `timestamp` falls in — the Sunday 17:00 America/Chicago at or
 // before it. Everything that resets weekly keys off this one boundary: the files CME publishes, the
@@ -48,6 +61,19 @@ inline Tools::Timestamp CmeWeekOpen(Tools::Timestamp timestamp = Tools::Timestam
 		weekOpen -= std::chrono::days{7};
 
 	return Tools::Timestamp::FromChrono(timeZone->to_sys(weekOpen));
+}
+
+// The latest turn of CME's business date at or before `timestamp`: 16:05 America/Chicago, a few minutes
+// after the 16:00 close at which CME moves its reference data (the front months among it) to the next
+// business date. Every day has one; the weekend's are harmless repeats.
+inline Tools::Timestamp CmeBusinessDateTurn(Tools::Timestamp timestamp = Tools::Timestamp::UtcNow())
+{
+	static const std::chrono::time_zone* timeZone = std::chrono::locate_zone("America/Chicago");
+	const std::chrono::local_time<std::chrono::nanoseconds> localTime = timeZone->to_local(timestamp.ToChrono());
+	std::chrono::local_seconds turn = std::chrono::floor<std::chrono::days>(localTime) + std::chrono::hours{16} + std::chrono::minutes{5};
+	if (localTime < turn)
+		turn -= std::chrono::days{1};
+	return Tools::Timestamp::FromChrono(timeZone->to_sys(turn));
 }
 
 struct CmeServerConfig
@@ -104,6 +130,36 @@ struct CmeServerConfig
 		return GetWeeklyDirectoryPath() / "MDP3.json";
 	}
 
+	// The week's trading schedule: every security group's market states, and when each market segment is live.
+	std::filesystem::path GetScheduleFilePath() const
+	{
+		return GetWeeklyDirectoryPath() / "Schedule.json";
+	}
+
+	// CME's gateway configuration: every market segment's gateway addresses and schema version.
+	std::filesystem::path GetMsgwConfigFilePath() const
+	{
+		return GetWeeklyDirectoryPath() / "MSGW.json";
+	}
+
+	// CME's front month of every product (its Reference Data API's lead month), at the Config root because the roll moves it mid-week; absent without API credentials.
+	std::filesystem::path GetFrontMonthsFilePath() const
+	{
+		return GetConfigDirectoryPath() / "FrontMonths.json";
+	}
+
+	// Today's dollar rates of the currencies the server names, as downloaded at start-up; the server's own rate files are written from it.
+	std::filesystem::path GetExchangeRatesFilePath() const
+	{
+		return GetConfigDirectoryPath() / "ExchangeRates.json";
+	}
+
+	// The hub's directory, where the library keeps its catalog, rate files and logs: the Realtime tree, under the server name and the environment.
+	std::filesystem::path GetServerDirectoryPath() const
+	{
+		return Provider::ServerContext::GetDirectoryPath(ServerName).string() + "_" + std::string(magic_enum::enum_name(Environment));
+	}
+
 	// The machine's market-segment layout: which segments this box runs, and on which cores.
 	std::filesystem::path GetMarketSegmentAllocationsFilePath() const
 	{
@@ -124,7 +180,7 @@ struct CmeServerConfig
 
 		// A missing staged file is the usual start-up failure; name the exact path here rather than
 		// let it surface later as whichever loader happened to open it first.
-		for (const std::filesystem::path& filePath : {GetILink3ConfigFilePath(), GetSecDefFilePath(), GetMDP3ConfigFilePath(), GetMarketSegmentAllocationsFilePath()})
+		for (const std::filesystem::path& filePath : {GetILink3ConfigFilePath(), GetSecDefFilePath(), GetMDP3ConfigFilePath(), GetScheduleFilePath(), GetMsgwConfigFilePath(), GetMarketSegmentAllocationsFilePath()})
 			if (!std::filesystem::exists(filePath))
 				throw std::runtime_error("CmeServerConfig: " + filePath.string() + " is missing; run Scripts/fetch-config.sh " + std::string(magic_enum::enum_name(Environment)));
 	}
@@ -135,11 +191,23 @@ struct CmeServerConfig
 		return "Scripts/fetch-config.sh";
 	}
 
-	// Are this week's downloaded files already staged? Both are written by the same run, so either
-	// missing means the week has not been fetched.
+	// Where the front-month download lives, relative to the repository root the server is started from.
+	static std::filesystem::path GetReferenceDataScriptFilePath()
+	{
+		return "Scripts/reference-data.py";
+	}
+
+	// Where the exchange-rate download lives, relative to the repository root the server is started from.
+	static std::filesystem::path GetExchangeRatesScriptFilePath()
+	{
+		return "Scripts/exchange-rates.py";
+	}
+
+	// Are this week's downloaded files already staged? All four are written by the same run, so any
+	// missing means the week has not been fetched (or was fetched before that file joined the run).
 	bool IsWeekStaged() const
 	{
-		return std::filesystem::exists(GetSecDefFilePath()) && std::filesystem::exists(GetMDP3ConfigFilePath());
+		return std::filesystem::exists(GetSecDefFilePath()) && std::filesystem::exists(GetMDP3ConfigFilePath()) && std::filesystem::exists(GetScheduleFilePath()) && std::filesystem::exists(GetMsgwConfigFilePath());
 	}
 
 	// Read an environment's settings file, check it, and return the config; throws on a bad file.
@@ -225,6 +293,80 @@ inline void StageWeeklyConfigFiles(ILink3::Environment environment)
 	std::cout << "success\n";
 }
 
+// One downloaded rate: dollars for one unit of a currency.
+struct DownloadedExchangeRate
+{
+	std::string Currency;
+	double UsdRate = 0;
+
+	struct glaze
+	{
+		using T = DownloadedExchangeRate;
+		static constexpr auto value = glz::object("Currency", &T::Currency, "UsdRate", &T::UsdRate);
+	};
+};
+
+// Scripts/exchange-rates.py's file: the source, its own update time, and every rate.
+struct DownloadedExchangeRates
+{
+	std::string Source;
+	int64_t UpdatedUnixSeconds = 0;
+	std::vector<DownloadedExchangeRate> Rates;
+
+	struct glaze
+	{
+		using T = DownloadedExchangeRates;
+		static constexpr auto value = glz::object("Source", &T::Source, "UpdatedUnixSeconds", &T::UpdatedUnixSeconds, "Rates", &T::Rates);
+	};
+};
+
+// Before the hub starts, bring the server's exchange-rate files up to date: download today's dollar rate of every currency the
+// library's Currency names (USD and US cents are conversions it seeds itself), and append each as one ExchangeRate line to
+// <server>/ExchangeRates/<currency>.exchangerate, whose last line the hub loads. A line is added only when the source has a
+// newer rate than the file's last, so restarts in one day add nothing. A failed download keeps the rates already on file, with
+// a warning; with none on file for some currency the start-up stops, since that currency's contracts could not be allocated.
+inline void StageExchangeRates(const CmeServerConfig& config)
+{
+	// Step 1: The currencies to fetch, from the library's own enum.
+	std::string currencies;
+	for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
+		if (currency != Data::Currency::USD && currency != Data::Currency::USc)
+			currencies += " " + std::string(magic_enum::enum_name(currency));
+	const std::filesystem::path ratesDirectoryPath = config.GetServerDirectoryPath() / "ExchangeRates";
+	std::filesystem::create_directories(ratesDirectoryPath);
+
+	// Step 2: The download; on failure, the rates already on file stand, when there are any for every currency.
+	std::cout << "Downloading exchange rates for" << currencies << "...\n";
+	const std::string command = CmeServerConfig::GetExchangeRatesScriptFilePath().string() + " " + config.GetExchangeRatesFilePath().string() + currencies;
+	if (std::system(command.c_str()) != 0)
+	{
+		for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
+			if (currency != Data::Currency::USD && currency != Data::Currency::USc && !std::filesystem::exists(Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), currency)))
+				throw std::runtime_error("CmeServerConfig: '" + command + "' failed and " + std::string(magic_enum::enum_name(currency)) + " has no rate on file");
+		std::cout << "WARNING: the exchange-rate download failed; trading on the rates already on file.\n";
+		return;
+	}
+
+	// Step 3: Each rate onto its currency's file, as the library's own ExchangeRate line, when newer than the file's last.
+	std::ifstream stream(config.GetExchangeRatesFilePath());
+	std::stringstream buffer;
+	buffer << stream.rdbuf();
+	const DownloadedExchangeRates downloaded = Tools::Json::Deserialize<DownloadedExchangeRates>(buffer.str());
+	const Tools::Timestamp updated(downloaded.UpdatedUnixSeconds * 1'000'000'000LL);
+	for (const DownloadedExchangeRate& rate : downloaded.Rates)
+	{
+		Data::ExchangeRate exchangeRate;
+		exchangeRate.Currency = Data::Currencies::FromString(rate.Currency);
+		exchangeRate.Timestamp = updated;
+		exchangeRate.UsdRate = rate.UsdRate;
+		const std::filesystem::path filePath = Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), exchangeRate.Currency);
+		const std::optional<std::string> lastLine = Tools::ReadLastLine(filePath.string());
+		if (lastLine && !(Tools::Json::Deserialize<Data::ExchangeRate>(*lastLine).Timestamp < updated))
+			continue;
+		std::ofstream(filePath, std::ios::app) << exchangeRate.ToString() << "\n";
+	}
+}
+
 // The hub's shared-memory identity, built from the settings and the two files they name: its
 // directory-path name, which core groups exist (the admin channel plus each segment's), and room for
 // every instrument with headroom for what a later security-definition file adds. Kept beside the
@@ -232,7 +374,7 @@ inline void StageWeeklyConfigFiles(ILink3::Environment environment)
 inline Provider::ServerHeader MakeServerHeader(const CmeServerConfig& cmeServerConfig, const MarketSegmentAllocations& marketSegmentAllocations, const SecDef::SecDefFile& secDefFile)
 {
 	Provider::ServerHeader serverHeader = Provider::Server::DefaultServerHeader;
-	serverHeader.ServerName = Tools::String128(Provider::ServerContext::GetDirectoryPath(cmeServerConfig.ServerName).string() + "_" + std::string(magic_enum::enum_name(cmeServerConfig.Environment)));
+	serverHeader.ServerName = Tools::String256(cmeServerConfig.GetServerDirectoryPath().string());
 	serverHeader.InstrumentsCapacity = static_cast<int32_t>(secDefFile.Instruments().size()) + 1024;
 	serverHeader.CoreGroupIds.Set(Socket::SocketChannel::Admin);
 	for (const MarketSegmentAllocation& marketSegmentAllocation : marketSegmentAllocations.Segments)

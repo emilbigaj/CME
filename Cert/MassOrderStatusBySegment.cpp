@@ -33,7 +33,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 
 	// Steps 5-7: The segment-scoped mass status request; one 150=I status report arrives per working order.
 	Cert::Step(5, "Order Mass Status Request, tag 585=100 (the production working-order reconcile)");
-	if (!gateway.SendOrder(ILink3::NewOrderMassStatusRequest(/*massStatusReqId*/ 1, marketSegmentId, config.Parties.Operator, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewOrderMassStatusRequest(/*massStatusReqId*/ 1, marketSegmentId, config.Parties.AlgoOperatorId, config.Parties.Location)))
 		return 1;
 	Cert::Step(6, "processing the status reports (35=8, 150=I; printed as they arrive)");
 	if (!Cert::PollFor(gateway, 15) || gateway.State() != ILink3::SessionState::Established)

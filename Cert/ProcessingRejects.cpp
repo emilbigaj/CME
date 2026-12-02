@@ -44,7 +44,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 	if (!Cert::SubmitLimit(gateway, config, instrument, /*quantity*/ 1, ILink3::TimeInForce::Day, /*clientOrderId*/ 9004, /*pollSeconds*/ 10))
 		return 1;
 	Cert::Step(8, "cancel the step-6 order (step 9 — the Order Cancel Reject — prints when it arrives)");
-	if (!gateway.SendOrder(ILink3::NewCancel(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*clientOrderId*/ 9004, config.Parties.Operator, /*orderRequestId*/ 9005, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewCancel(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*clientOrderId*/ 9004, config.Parties.AlgoOperatorId, /*orderRequestId*/ 9005, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 10))
 		return 1;
@@ -54,7 +54,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 	if (!Cert::SubmitLimit(gateway, config, instrument, /*quantity*/ 1, ILink3::TimeInForce::Day, /*clientOrderId*/ 9006, /*pollSeconds*/ 10))
 		return 1;
 	Cert::Step(12, "replace the step-10 order (step 13 — the Order Cancel Replace Reject — prints when it arrives)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 2, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 9006, config.Parties.Operator, /*orderRequestId*/ 9007, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 2, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 9006, config.Parties.AlgoOperatorId, /*orderRequestId*/ 9007, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 10) || gateway.State() != ILink3::SessionState::Established)
 		return 1;

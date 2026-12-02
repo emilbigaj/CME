@@ -354,7 +354,7 @@ inline size_t EncodePartyDetailsDefinitionRequest(const PartyDetailsConfig& part
 	addParty(parties.TakeUpFirm, PartyDetailRole::TakeUpFirm);           // 96
 	addParty(parties.TakeUpAccount, PartyDetailRole::TakeUpAccount);     // 1000
 	addParty(parties.ExecutingFirm, PartyDetailRole::ExecutingFirm);     // 1
-	addParty(parties.Operator, PartyDetailRole::Operator);               // 118
+	addParty(parties.AlgoOperatorId, PartyDetailRole::Operator);      // 118
 	addParty(parties.CustomerAccount, PartyDetailRole::CustomerAccount); // 24
 
 	// Step 4: Append the party group, then an empty regulatory-publications group.
@@ -422,13 +422,13 @@ inline size_t EncodeTerminate(uint64_t uuid, const std::string& reason, std::spa
 	return FrameMessage(dst, Terminate::TemplateId, Terminate::BlockLength, &terminate, sizeof(terminate), 0);
 }
 
-// Build a framed RetransmitRequest(508): ask CME to resend `count` business messages from `fromSeqNo` to recover after a reconnect (both session ids are the current one); not signed, no trailing field.
-inline size_t EncodeRetransmitRequest(uint64_t uuid, uint32_t fromSeqNo, uint16_t count, std::span<uint8_t> dst)
+// Build a framed RetransmitRequest(508): ask CME to resend `count` business messages from `fromSeqNo` to recover after a reconnect; `lastUuid` is the session id the numbers belong to — the current one, or a previous session's whose messages CME still keeps for the week. Not signed, no trailing field.
+inline size_t EncodeRetransmitRequest(uint64_t uuid, uint32_t fromSeqNo, uint16_t count, std::span<uint8_t> dst, uint64_t lastUuid)
 {
 	// Step 1: Fill the small body.
 	RetransmitRequest request{};
 	request.UUID = uuid;
-	request.LastUUID = uuid;
+	request.LastUUID = lastUuid;
 	request.RequestTimestamp = RequestTimestampUtcNow();
 	request.FromSeqNo = fromSeqNo;
 	request.MsgCount = count;
@@ -444,6 +444,7 @@ struct FramedMessage
 	uint16_t BlockLength = 0;
 	const uint8_t* Body = nullptr;   // first byte of the message body (past both headers)
 	size_t TotalLength = 0;          // whole message size, so the caller can advance past it
+	Tools::Timestamp NicTimestamp;   // the adapter's arrival stamp of the segment that completed the frame; zero on a kernel socket
 
 	// Reinterpret the body as a generated struct; the caller must have checked the template id first.
 	template <typename T>

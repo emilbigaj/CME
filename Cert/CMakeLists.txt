@@ -75,3 +75,23 @@ target_link_libraries(OrderCancelReplaceWithoutOrderId PRIVATE ILink3Lib SecDefL
 
 add_executable(OrderCancelWithoutOrderId "OrderCancelWithoutOrderId.cpp")
 target_link_libraries(OrderCancelWithoutOrderId PRIVATE ILink3Lib SecDefLib)
+
+# Audit trail suite: the same scripted order flows, judged by the day's audit trail CSV, which each
+# program renders from the wire logs when its scenario ends (CertAuditTrail.hpp is the shared shell).
+add_executable(AuditTrailNewOrder "AuditTrailNewOrder.cpp")
+target_link_libraries(AuditTrailNewOrder PRIVATE ServerLib AuditTrailLib)
+
+add_executable(AuditTrailSpreadOrder "AuditTrailSpreadOrder.cpp")
+target_link_libraries(AuditTrailSpreadOrder PRIVATE ServerLib AuditTrailLib)
+
+add_executable(AuditTrailFillAndKill "AuditTrailFillAndKill.cpp")
+target_link_libraries(AuditTrailFillAndKill PRIVATE ServerLib AuditTrailLib)
+
+add_executable(AuditTrailOrderModification "AuditTrailOrderModification.cpp")
+target_link_libraries(AuditTrailOrderModification PRIVATE ServerLib AuditTrailLib)
+
+add_executable(AuditTrailMassOrderCancel "AuditTrailMassOrderCancel.cpp")
+target_link_libraries(AuditTrailMassOrderCancel PRIVATE ServerLib AuditTrailLib)
+
+add_executable(AuditTrailPartyDetails "AuditTrailPartyDetails.cpp")
+target_link_libraries(AuditTrailPartyDetails PRIVATE ServerLib AuditTrailLib)

@@ -45,7 +45,7 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 	if (!Cert::SubmitLimit(gateway, config, instrument, /*quantity*/ 1, ILink3::TimeInForce::Day, /*clientOrderId*/ 12001, /*pollSeconds*/ 5))
 		return 1;
 	Cert::Step(7, "second limit Day order; the venue now fails the primary over");
-	gateway.SendOrder(ILink3::NewLimitOrder(instrument.SecurityId, ILink3::SideReq::Buy, /*quantity*/ 1, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 12002, config.Parties.Operator, /*partyDetailsListReqId*/ 0, /*orderRequestId*/ 12002, config.Parties.Location));
+	gateway.SendOrder(ILink3::NewLimitOrder(instrument.SecurityId, ILink3::SideReq::Buy, /*quantity*/ 1, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 12002, config.Parties.AlgoOperatorId, /*partyDetailsListReqId*/ 0, /*orderRequestId*/ 12002, config.Parties.Location));
 
 	// The kill: poll until the connection dies (the venue takes the primary down).
 	std::cout << "\nWaiting for the venue to kill the primary (up to 90s)...\n";

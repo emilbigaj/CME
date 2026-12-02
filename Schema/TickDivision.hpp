@@ -40,10 +40,10 @@ public:
 	TickDivision() = default;
 	explicit TickDivision(int64_t step) { Set(step); }
 
-	// Build the division from an instrument's display tick and factor: one tick is tickSize/displayFactor Globex units, times a billion for the nine-decimal wire mantissa.
+	// Build the division from an instrument's display tick and factor: one tick is tickSize/displayFactor Globex units, scaled to the nine-decimal wire mantissa before rounding — the unit can be fractional (FX futures tick in half units: 6E is 0.5 x 0.0001).
 	static TickDivision FromDisplayTick(double tickSize, double displayFactor)
 	{
-		return TickDivision(static_cast<int64_t>(std::llround(tickSize / displayFactor)) * 1'000'000'000LL);
+		return TickDivision(std::llround(tickSize / displayFactor * 1'000'000'000.0));
 	}
 
 	// Set the tick step (a nonzero nine-decimal mantissa per tick) and precompute the divide.

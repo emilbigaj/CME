@@ -40,7 +40,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->InstrumentHeader128.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
 		// A resting buy just above the daily low limit. Anchoring near prior settle breaks whenever the
 		// market has moved since the file was written: CME's dynamic band hugs the LAST trade, and a buy
 		// above last-plus-delta rejects (2179). The dynamic high band can never sit below the daily low
@@ -100,7 +100,7 @@ int main(int argc, char** argv)
 
 		// Step 6: Send one Limit buy of 1 lot at the resting price; registered mode sends the order alone referencing the id, on-demand pairs it with a definition (id 0).
 		ILink3::NewOrderSingle order = ILink3::NewLimitOrder( securityId, ILink3::SideReq::Buy, /*quantity*/ 1, priceMantissa, ILink3::TimeInForce::Day,
-			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.Operator,
+			/*clientOrderId*/ 10001, /*senderId*/ config.Parties.AlgoOperatorId,
 			/*partyDetailsListReqId*/ 0, /*orderRequestId*/ 1, /*location*/ config.Parties.Location);
 		gateway.SendOrder(order);
 

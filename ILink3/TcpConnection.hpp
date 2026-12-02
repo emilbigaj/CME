@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "Timestamp.hpp"
+
 namespace ILink3
 {
 
@@ -32,6 +34,15 @@ class TcpConnection
 	int _fd = -1;   // operating-system handle; -1 means none
 
 public:
+	// A kernel socket carries no adapter stamp: stays zero, and the gateway stamps arrivals with its own clock (the kernel-bypass connection fills it).
+	Tools::Timestamp LastNicTimestamp;
+
+	// A kernel socket reports no adapter transmit stamps either: nothing waits for one, and the poll is empty.
+	static constexpr bool StampsTransmits = false;
+	uint32_t SentBytes() const { return 0; }
+	template <typename OnStamp>
+	void PollTransmitStamps(OnStamp&&) {}
+
 	TcpConnection() = default;
 
 	// Release the connection when this object goes away.

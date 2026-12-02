@@ -21,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "Timestamp.hpp"
+
 namespace Mdp3
 {
 
@@ -31,6 +33,9 @@ class UdpReceiver
 	int _fd = -1;   // operating-system handle; -1 means not joined
 
 public:
+	// A kernel socket carries no adapter stamp: stays zero, and the owner stamps arrivals with its own clock (the kernel-bypass receiver fills it).
+	Tools::Timestamp LastNicTimestamp;
+
 	UdpReceiver() = default;
 
 	~UdpReceiver()

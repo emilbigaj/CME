@@ -9,11 +9,14 @@
 // and each message type's column set come from the Client Systems Wiki, "iLink 3 - Minimum
 // Acceptable Audit Trail Elements - Data Definitions and Validation Rules" and its child pages.
 //
-// One row per business message in either direction (the session layer has no rows), across every
-// gateway of the environment including the Service Gateway's party registration, in the order the
-// system processed them. An Order Mass Action Report becomes one row per cancelled order.
+// One row per business message in either direction (the session layer has no rows), in the order
+// the system processed them; an Order Mass Action Report becomes one row per cancelled order. Two
+// renderings: a UTC day across every gateway of the environment, which certification uploads; and
+// the production sample Market Regulation asks for — one trade date, one iLink session, with the
+// party registration that session's messages reference even when it was sent on an earlier day.
 
 #include "CmeLogger.hpp"      // the log layout and the direction text, shared with the writer of the log
+#include "CmeServerConfig.hpp"   // the trade date's window, on the server's own Chicago-time boundary
 #include "ILink3Config.hpp"
 #include "ILink3Sbe.hpp"      // the schema's enums: every CME code is the value behind a logged name
 #include "Json.hpp"
@@ -30,16 +33,40 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace AuditTrail
 {
+
+// The instrument universe's exchange symbols by SecurityID, from a staged security-definition
+// file (tags 48 and 55 only). The portal names contracts by symbol, so the Instrument column
+// carries the symbol wherever the catalog knows the id and the id itself otherwise.
+using Symbols = std::unordered_map<int32_t, std::string>;
+inline Symbols LoadSymbols(const std::filesystem::path& secdefPath)
+{
+	Symbols symbols;
+	std::ifstream file(secdefPath);
+	if (!file.is_open())
+		throw std::runtime_error("AuditTrail: cannot read " + secdefPath.string());
+	for (std::string line; std::getline(file, line);)
+	{
+		const size_t idAt = line.find("\x01" "48=");
+		const size_t symbolAt = line.find("\x01" "55=");
+		if (idAt == std::string::npos || symbolAt == std::string::npos)
+			continue;
+		const int32_t securityId = std::stoi(line.substr(idAt + 4, line.find('\x01', idAt + 4) - idAt - 4));
+		symbols[securityId] = line.substr(symbolAt + 4, line.find('\x01', symbolAt + 4) - symbolAt - 4);
+	}
+	return symbols;
+}
 
 // The 54 columns in CME's order: the enum indexes a row, ColumnNames is the header text. Columns
 // 31 to 38 belong to mass quoting, which this system does not do, and stay blank on every row.
@@ -144,24 +171,36 @@ class LoggedMessage
 {
 	std::map<std::string, glz::raw_json, std::less<>> _fields;
 	int32_t _marketSegmentId = 0;
+	const Symbols* _symbols = nullptr;
 
 public:
 	// Parse one log line; throws naming the fault when the line is not a JSON object.
-	static LoggedMessage Parse(std::string_view line, int32_t marketSegmentId)
+	static LoggedMessage Parse(std::string_view line, int32_t marketSegmentId, const Symbols& symbols)
 	{
 		LoggedMessage message;
 		message._marketSegmentId = marketSegmentId;
+		message._symbols = &symbols;
 		if (const glz::error_ctx error = glz::read_json(message._fields, line); error)
 			throw std::runtime_error("AuditTrail: unreadable log line: " + glz::format_error(error, line));
 		return message;
 	}
 
 	int32_t MarketSegmentId() const { return _marketSegmentId; }
+
+	// The message's contract as the portal names it: the exchange symbol when the catalog knows the SecurityID, else the id; blank when absent or null.
+	std::string Instrument() const
+	{
+		const std::string securityId = Number<int32_t>("SecurityID");
+		if (securityId.empty())
+			return "";
+		const auto symbol = _symbols->find(std::stoi(securityId));
+		return symbol == _symbols->end() ? securityId : symbol->second;
+	}
 	bool Has(std::string_view field) const { return _fields.contains(field); }
 	std::string ObjectType() const { return Text("ObjectType"); }
 	bool SentToCme() const { return Text("Direction") == ILink3::ToText(ILink3::Direction::Send); }
 	int64_t SoftwareTimestamp() const { return Tools::Timestamp::FromString(Text("SoftwareTimestamp")).NanosSinceEpoch; }
-	int64_t SendingTime() const { return static_cast<int64_t>(As<uint64_t>("SendingTimeEpoch")); }
+	int64_t SendingTime() const { return Has("SendingTimeEpoch") ? static_cast<int64_t>(As<uint64_t>("SendingTimeEpoch")) : 0; }   // a session-layer or hex-dumped line has none: 0, which renders no cell
 
 	// A text field, or blank when absent.
 	std::string Text(std::string_view field) const
@@ -214,7 +253,7 @@ public:
 		std::vector<LoggedMessage> entries;
 		if (Has(field))
 			for (const glz::raw_json& entry : As<std::vector<glz::raw_json>>(field))
-				entries.push_back(Parse(entry.str, _marketSegmentId));
+				entries.push_back(Parse(entry.str, _marketSegmentId, *_symbols));
 		return entries;
 	}
 
@@ -267,7 +306,7 @@ inline const std::map<Column, ColumnSource> ColumnSources = {
 	{Column::SendingTimestamps,              [](const LoggedMessage& m) { return ToCmeTimestamp(m.SendingTime()); }},
 	{Column::OperatorId,                     [](const LoggedMessage& m) { return FirstNonEmpty({m.Text("SenderID"), m.PartyId(ILink3::PartyDetailRole::Operator)}); }},
 	{Column::ManualOrderIndicator,           [](const LoggedMessage& m) { return m.Code<ILink3::ManualOrdIndReq>("ManualOrderIndicator"); }},
-	{Column::Instrument,                     [](const LoggedMessage& m) { return FirstNonEmpty({m.Number<int32_t>("SecurityID"), m.Text("SecurityGroup"), std::to_string(m.MarketSegmentId())}); }},
+	{Column::Instrument,                     [](const LoggedMessage& m) { return FirstNonEmpty({m.Instrument(), m.Text("SecurityGroup"), std::to_string(m.MarketSegmentId())}); }},
 	{Column::GlobexOrderId,                  [](const LoggedMessage& m) { return m.Number<uint64_t>("OrderID"); }},
 	{Column::ClientOrderId,                  [](const LoggedMessage& m) { return m.Text("ClOrdID"); }},
 	{Column::OrderRequestId,                 [](const LoggedMessage& m) { return m.Number<uint64_t>("OrderRequestID"); }},
@@ -415,32 +454,81 @@ public:
 };
 
 // The day's audit trail for one environment: every configured gateway's wire log for the date,
-// read back, kept to the message types with rows, ordered as the system processed them, and written
-// as the CSV.
+// read back, kept to the message types with rows, contracts named by symbol from the catalog given,
+// ordered as the system processed them, and written as the CSV.
 class AuditTrailWriter
 {
 	ILink3::ILink3Config _config;
+	Symbols _symbols;
 	OrderFlows _orderFlows;
 
 public:
-	explicit AuditTrailWriter(const ILink3::ILink3Config& config) : _config(config) {}
+	AuditTrailWriter(const ILink3::ILink3Config& config, Symbols symbols) : _config(config), _symbols(std::move(symbols)) {}
 
-	// Every gateway's messages for the date, in processing order.
+	// One gateway's messages from one UTC day's log, in log order (a gateway without traffic that day has no file); one message per non-blank line.
+	std::vector<LoggedMessage> ReadLog(int32_t marketSegmentId, Tools::Timestamp date) const
+	{
+		std::vector<LoggedMessage> messages;
+		std::ifstream log(ILink3::GetLogDirectoryPath(_config.Environment, marketSegmentId) / (date.ToDateString() + ".log"));
+		for (std::string line; std::getline(log, line);)
+			if (!line.empty())
+				messages.push_back(LoggedMessage::Parse(line, marketSegmentId, _symbols));
+		return messages;
+	}
+
+	// Every gateway's messages for the UTC date, in the order of their Sending Timestamps column (the clock the file shows, so it runs sequentially; ours at send, CME's at send for what we received).
 	std::vector<LoggedMessage> ReadDay(Tools::Timestamp date) const
 	{
-		// Step 1: Each gateway logs to its own directory; read the date's file from each (a gateway without traffic that day has none), one message per non-blank line.
 		std::vector<LoggedMessage> messages;
 		for (const ILink3::MarketSegment& segment : _config.MarketSegments)
-		{
-			std::ifstream log(ILink3::GetLogDirectoryPath(_config.Environment, segment.MarketSegmentID) / (date.ToDateString() + ".log"));
-			for (std::string line; std::getline(log, line);)
-				if (!line.empty())
-					messages.push_back(LoggedMessage::Parse(line, segment.MarketSegmentID));
-		}
-
-		// Step 2: One order across gateways: the software timestamp is one clock, stamped as each message was sent or received.
-		std::stable_sort(messages.begin(), messages.end(), [](const LoggedMessage& a, const LoggedMessage& b) { return a.SoftwareTimestamp() < b.SoftwareTimestamp(); });
+			for (LoggedMessage& message : ReadLog(segment.MarketSegmentID, date))
+				messages.push_back(std::move(message));
+		SortBySendingTime(messages);
 		return messages;
+	}
+
+	// One gateway's messages whose Sending Timestamp lies inside a time window, in log order, gathered from every UTC day's log the window touches.
+	std::vector<LoggedMessage> ReadWindow(int32_t marketSegmentId, Tools::Timestamp open, Tools::Timestamp close) const
+	{
+		std::vector<LoggedMessage> messages;
+		for (Tools::Timestamp date = open.Date(); date <= close.Date(); date = date.AddDays(1))
+			for (LoggedMessage& message : ReadLog(marketSegmentId, date))
+				if (const int64_t at = message.SendingTime(); at >= open.NanosSinceEpoch && at < close.NanosSinceEpoch)
+					messages.push_back(std::move(message));
+		return messages;
+	}
+
+	// The party registrations (the CX messages) a set of messages reference, found on the Service Gateway's logs: within the window first, then day by day back to the trading week's open, since the production server registers once at startup. Each is returned once; one not found is reported on stderr.
+	std::vector<LoggedMessage> ReferencedRegistrations(const std::vector<LoggedMessage>& messages, Tools::Timestamp open, Tools::Timestamp close) const
+	{
+		// Step 1: The ids referenced by the messages the file renders — a registration defines its id rather than referencing it, and a message without a row, such as a party details query, names no registration; id 0 is an on-demand definition sent inline on the order session itself.
+		std::vector<std::string> wanted;
+		for (const LoggedMessage& message : messages)
+			if (const std::string id = message.Number<uint64_t>("PartyDetailsListReqID"); MessageKinds.contains(message.ObjectType()) && message.ObjectType() != ILink3::PartyDetailsDefinitionRequest::ObjectType && !id.empty() && id != "0" && std::find(wanted.begin(), wanted.end(), id) == wanted.end())
+				wanted.push_back(id);
+
+		// Step 2: Less the ids whose registration the file already holds — the Service Gateway's own window, when it is among the sampled segments (every configured one is, for "all").
+		for (const LoggedMessage& message : messages)
+			if (message.ObjectType() == ILink3::PartyDetailsDefinitionRequest::ObjectType)
+				std::erase(wanted, message.Number<uint64_t>("PartyDetailsListReqID"));
+
+		// Step 3: Search the Service Gateway's logs from the window's last day back to the week's open, keeping the registration that defined each id.
+		std::vector<LoggedMessage> registrations;
+		const Tools::Timestamp weekOpen = Server::CmeWeekOpen(open);
+		for (Tools::Timestamp date = close.Date(); !wanted.empty() && date >= weekOpen.Date(); date = date.AddDays(-1))
+			for (LoggedMessage& message : ReadLog(_config.ServiceGatewayMarketSegmentID, date))
+			{
+				if (message.ObjectType() != ILink3::PartyDetailsDefinitionRequest::ObjectType)
+					continue;
+				const auto id = std::find(wanted.begin(), wanted.end(), message.Number<uint64_t>("PartyDetailsListReqID"));
+				if (id == wanted.end())
+					continue;
+				wanted.erase(id);
+				registrations.push_back(std::move(message));
+			}
+		for (const std::string& id : wanted)
+			std::cerr << "AuditTrail: no registration found for party details list id " << id << " back to the week's open\n";
+		return registrations;
 	}
 
 	// The message's audit rows: none for a type the spec does not list, one otherwise, or one per cancelled order for a mass action report.
@@ -475,11 +563,42 @@ public:
 		return rows;
 	}
 
-	// The whole day as CSV: the header, then every row.
+	// The whole UTC day, every gateway, as CSV: the header, then every row.
 	void Write(Tools::Timestamp date, std::ostream& out)
 	{
+		WriteRows(ReadDay(date), out);
+	}
+
+	// The production sample for one trade date and the iLink session: the market segments given (every configured one when none), plus the registrations their messages reference, all in one time order so the timestamps run sequentially (a registration from an earlier day falls first by itself).
+	void WriteProductionSample(Tools::Timestamp tradeDate, std::vector<int32_t> marketSegmentIds, std::ostream& out)
+	{
+		const auto [open, close] = Server::CmeTradeDateWindow(tradeDate);
+		if (marketSegmentIds.empty())
+			for (const ILink3::MarketSegment& segment : _config.MarketSegments)
+				marketSegmentIds.push_back(segment.MarketSegmentID);
+		std::vector<LoggedMessage> messages;
+		for (const int32_t marketSegmentId : marketSegmentIds)
+			for (LoggedMessage& message : ReadWindow(marketSegmentId, open, close))
+				messages.push_back(std::move(message));
+		for (LoggedMessage& registration : ReferencedRegistrations(messages, open, close))
+			messages.push_back(std::move(registration));
+		SortBySendingTime(messages);
+		WriteRows(messages, out);
+	}
+
+private:
+	// The order the file shows: its Sending Timestamps column; equal stamps keep log order.
+	static void SortBySendingTime(std::vector<LoggedMessage>& messages)
+	{
+		std::stable_sort(messages.begin(), messages.end(), [](const LoggedMessage& a, const LoggedMessage& b) { return a.SendingTime() < b.SendingTime(); });
+	}
+
+	// The header, then every row of every message, as CSV; each file numbers its order flows from the start.
+	void WriteRows(const std::vector<LoggedMessage>& messages, std::ostream& out)
+	{
+		_orderFlows = OrderFlows{};
 		out << JoinCsv(ColumnNames) << '\n';
-		for (const LoggedMessage& message : ReadDay(date))
+		for (const LoggedMessage& message : messages)
 			for (const Row& row : RowsOf(message))
 				out << row.ToCsvLine() << '\n';
 	}

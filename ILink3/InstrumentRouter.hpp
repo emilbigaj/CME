@@ -22,6 +22,7 @@
 #include "Wire.hpp"
 #include "Order.hpp"             // Execution::OrderTarget / OrderState / OrderRejected / Fill
 #include "OrderIdAllocator.hpp"  // the client order id <-> global index packing
+#include "LatencyName.hpp"
 #include "String.hpp"
 #include "Timestamp.hpp"
 
@@ -45,7 +46,8 @@ class BasicInstrumentRouter
 	Gateway* _gateway;                     // the session this instrument's orders go out on
 	Schema::TickDivision _tickDivision;          // exact tick<->price conversion for this instrument
 	double _displayFactor;                 // wire price mantissa x 1e-9 x this = the conventional price the server accounts in
-	std::string _senderId;                 // operator id stamped on each order (built once)
+	std::string _algoOperatorId;           // operator id (SenderID) stamped on each algo order
+	std::string _manualOperatorId;         // operator id (SenderID) stamped on each manual order
 	std::string _location;                 // desk location stamped on each order (built once)
 
 	// ---- spread legs (a spread only; a future never sets these) ----
@@ -72,9 +74,11 @@ class BasicInstrumentRouter
 		int32_t Seq = 0;
 		Execution::OrderTargetAction Action{};
 		Execution::OrderProfile OrderProfile{};
+		Tools::Timestamp SentTimestamp;  // when the request left us; against the answer's exchange time, the way to the match engine
 
 		bool IsEmpty() const { return OrderRequestId == 0; }
 	};
+
 
 	// This instrument's in-flight requests until their responses take them. A ring, not a map:
 	// pushes are in order and answered promptly, so a live entry is overwritten only if a full
@@ -90,9 +94,12 @@ class BasicInstrumentRouter
 		// Remember what `orderRequestId` asked for; always claims the next slot.
 		void Push(uint64_t orderRequestId, uint64_t clientOrderId, int32_t seq, Execution::OrderTargetAction action, Execution::OrderProfile orderProfile)
 		{
-			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{orderRequestId, clientOrderId, seq, action, orderProfile};
+			_entries[_writeIndex & (Capacity - 1)] = OrderRequest{orderRequestId, clientOrderId, seq, action, orderProfile, Tools::Timestamp{}};
 			++_writeIndex;
 		}
+
+		// The request pushed last, to complete once its message has left.
+		OrderRequest& Last() { return _entries[(_writeIndex - 1) & (Capacity - 1)]; }
 
 		// Find `orderRequestId`, hand back its request, and free the slot; empty on a miss. The
 		// scan is bounded by the genuinely outstanding window.
@@ -119,6 +126,28 @@ class BasicInstrumentRouter
 		}
 	};
 	OrderRequestRing _orderRequests;
+	Tools::Timestamp _reportNicTimestamp;   // the arrival of the exchange message being reconciled, for every header it makes; zero outside one, where a header takes the moment it is made
+
+	// Holds an exchange message's arrival for every header made while it is reconciled, and clears it on the way out — thrown or not — so no later header inherits it.
+	struct ReportArrival
+	{
+		Tools::Timestamp& Slot;
+		ReportArrival(Tools::Timestamp& slot, Tools::Timestamp arrival) : Slot(slot) { Slot = arrival; }
+		~ReportArrival() { Slot = Tools::Timestamp{}; }
+		ReportArrival(const ReportArrival&) = delete;
+		ReportArrival& operator=(const ReportArrival&) = delete;
+	};
+
+	// The wire both ways around an exchange answer: the request from leaving us to the match engine's clock (when the answer names a request we sent), and the answer from that clock to its arrival here.
+	void RecordWire(const OrderRequest& orderRequest, Tools::Timestamp exchangeTimestamp, LatencyName reply) const
+	{
+		if (exchangeTimestamp.NanosSinceEpoch == 0)
+			return;
+		if (!orderRequest.IsEmpty() && orderRequest.SentTimestamp.NanosSinceEpoch != 0)
+			RecordLatency(LatencyName::OrderRequestWire, exchangeTimestamp - orderRequest.SentTimestamp);
+		if (_reportNicTimestamp.NanosSinceEpoch != 0)
+			RecordLatency(reply, _reportNicTimestamp - exchangeTimestamp);
+	}
 
 	// The last state the server acked for this order, or empty when the id no longer matches.
 	Execution::OrderState LastAcked(uint64_t clientOrderId)
@@ -144,8 +173,8 @@ public:
 	// Wired by the owner: the last acked order state for a client order id (a fill's durable truth).
 	std::function<Execution::OrderState(uint64_t clientOrderId)> ReadOrderState;
 
-	BasicInstrumentRouter(int32_t instrumentId, int32_t securityId, Gateway* gateway, double tickSize, double displayFactor, const std::string& senderId, const std::string& location)
-		: _instrumentId(instrumentId), _securityId(securityId), _gateway(gateway), _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)), _displayFactor(displayFactor), _senderId(senderId), _location(location)
+	BasicInstrumentRouter(int32_t instrumentId, int32_t securityId, Gateway* gateway, double tickSize, double displayFactor, const std::string& algoOperatorId, const std::string& manualOperatorId, const std::string& location)
+		: _instrumentId(instrumentId), _securityId(securityId), _gateway(gateway), _tickDivision(Schema::TickDivision::FromDisplayTick(tickSize, displayFactor)), _displayFactor(displayFactor), _algoOperatorId(algoOperatorId), _manualOperatorId(manualOperatorId), _location(location)
 	{
 	}
 
@@ -196,29 +225,37 @@ public:
 		const OrderRequestId orderRequestId = _gateway->NextOrderRequestId(_instrumentId);
 		_orderRequests.Push(orderRequestId, clientOrderId, orderTarget.OrderHeader.Seq, action, orderTarget.OrderProfile);
 
-		// Step 2: Build and send this action's wire message.
+		// Step 2: Build and send this action's wire message, under the operator id registered for its kind (algo or manual); the send is timed, the moment it left is kept with the request, and a triggered order waits for the adapter's transmit stamp.
+		const std::string& senderId = isAlgoOrder ? _algoOperatorId : _manualOperatorId;
 		bool sent = false;
-		if (isCreate)
-			sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa, timeInForce, clientOrderId, _senderId, 0, orderRequestId, _location, !isAlgoOrder));
-		else if (isCancel)
-			sent = _gateway->SendOrder(NewCancel(_securityId, side, exchangeOrderId, clientOrderId, _senderId, orderRequestId, _location, !isAlgoOrder));
-		else
-			sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId, quantity, priceMantissa, timeInForce, clientOrderId, _senderId, orderRequestId, _location, !isAlgoOrder));
+		{
+			Tools::Latency sendOrderLatency(static_cast<int32_t>(LatencyName::SendOrder));
+			if (isCreate)
+				sent = _gateway->SendOrder(NewLimitOrder(_securityId, side, quantity, priceMantissa, timeInForce, clientOrderId, senderId, 0, orderRequestId, _location, !isAlgoOrder));
+			else if (isCancel)
+				sent = _gateway->SendOrder(NewCancel(_securityId, side, exchangeOrderId, clientOrderId, senderId, orderRequestId, _location, !isAlgoOrder));
+			else
+				sent = _gateway->SendOrder(NewReplace(_securityId, side, exchangeOrderId, quantity, priceMantissa, timeInForce, clientOrderId, senderId, orderRequestId, _location, !isAlgoOrder));
+		}
+		if (sent)
+		{
+			_orderRequests.Last().SentTimestamp = _gateway->LastSendTimestamp();
+			if (orderTarget.TriggerTimestamp.NanosSinceEpoch != 0)
+				_gateway->NoteOrderTrigger(orderTarget.TriggerTimestamp);
+		}
 
 		// Step 3: A failed send means the session is down and the exchange never saw the message; the rejection settles everything downstream (the server's reject event rolls the queue tracker back).
 		if (!sent)
 			OnOrderRefused(orderTarget, Execution::OrderRejectedReason::ConnectionBroken, "session down: request never reached the exchange");
 	}
 
-	// Refuse a request that never reached the wire. The rejection mirrors the refused target, and a refused
-	// create also advances to Done: the hub marked it Active when the target arrived, and with nothing sent
-	// there is no report coming to finish it — an order that does not exist must not be left working. A
-	// refused amend or cancel leaves the original order exactly as it was.
+	// Refuse a request that never reached the wire. The rejection mirrors the refused target; for a refused
+	// create the hub publishes the Done itself, ahead of the rejection, so an order that does not exist is
+	// never left working. A refused replace, reduce or cancel leaves the original order exactly as it was.
+	// Why a header of its own: the target's carries the client's send time, and the server keeps whatever stamp it is handed; the refusal is made now
 	void OnOrderRefused(const Execution::OrderTarget& orderTarget, Execution::OrderRejectedReason reason, const std::string& text)
 	{
-		OnOrderRejected(orderTarget.OrderHeader, orderTarget.OrderTargetAction, Execution::OrderRejectedSource::Server, orderTarget.OrderProfile, Reasons(reason), text);
-		if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create)
-			OnOrderState(orderTarget.OrderHeader.OrderId, orderTarget.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, orderTarget.OrderProfile, 0, Tools::Timestamp(0), 0);
+		OnOrderRejected(MakeHeader(orderTarget.OrderHeader.OrderId, orderTarget.OrderHeader.Seq), orderTarget.OrderTargetAction, Execution::OrderRejectedSource::Server, orderTarget.OrderProfile, Reasons(reason), text);
 	}
 
 	// Decode this message as its concrete report type and hand it to `visit`; false if not an
@@ -256,9 +293,10 @@ public:
 		return parsed;
 	}
 
-	// Reconcile one report from CME: a state change advances the order, a modify-reject leaves it working, a business reject settles the message CME refused.
+	// Reconcile one report from CME: a state change advances the order, a modify-reject leaves it working, a business reject settles the message CME refused. The message's arrival stamps everything the report publishes.
 	void OnBusinessMessage(const FramedMessage& message)
 	{
+		const ReportArrival reportArrival(_reportNicTimestamp, message.NicTimestamp);
 		VisitReport(message, [this](const auto& report)
 		{
 			using Report = std::decay_t<decltype(report)>;
@@ -289,19 +327,18 @@ public:
 		OnRequestRefused(orderRequest, Reasons(Execution::OrderRejectedReason::ConnectionBroken), "not applied: the request never reached the exchange", Tools::Timestamp::UtcNow());
 	}
 
-	// Settle a request the exchange refused or never received. A refused new order is done and its state advances to Done, exactly like an ExecutionReportReject; a refused cancel or replace leaves the original working, like an OrderCancelReject.
+	// Settle a request the exchange refused or never received: only the rejection goes back. For a refused new order the hub publishes its Done ahead of it, exactly like an ExecutionReportReject; a refused cancel, replace or reduce leaves the original working, like an OrderCancelReject.
 	void OnRequestRefused(const OrderRequest& orderRequest, Tools::Bitset64 reasons, const std::string& text, Tools::Timestamp exchangeTimestamp)
 	{
 		OnOrderRejected(MakeHeader(orderRequest.ClientOrderId, orderRequest.Seq, exchangeTimestamp), orderRequest.Action, Execution::OrderRejectedSource::Exchange, orderRequest.OrderProfile, reasons, text);
-		if (orderRequest.Action == Execution::OrderTargetAction::Create)
-			OnOrderState(orderRequest.ClientOrderId, orderRequest.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, orderRequest.OrderProfile, 0, exchangeTimestamp, 0);
 	}
 
 	// Reconcile one state-changing report (accept, replace, cancel, trade, or a refused create) into
 	// one order state. A trade publishes that state together with every fill it produced as one event
 	// — an outright's one fill; a spread's own fill and then one per leg — so the server writes the
 	// filled count and every position under one lock and no strategy sees one ahead of another. Every
-	// other report publishes the state alone; a reject sends its rejection first.
+	// other report publishes the state alone, except a reject: it sends only the rejection, and the hub
+	// publishes the Done ahead of it.
 	template <typename Report>
 	void OnOrderChanged(const Report& report)
 	{
@@ -314,6 +351,7 @@ public:
 		constexpr bool isTrade = std::is_same_v<Report, ExecutionReportTradeOutright> || std::is_same_v<Report, ExecutionReportTradeSpread>;
 		if (!isTrade)   // a trade answers no request
 			orderRequest = _orderRequests.Take(report.OrderRequestID);
+		RecordWire(orderRequest, exchangeTimestamp, isTrade ? LatencyName::FillWire : LatencyName::OrderReplyWire);
 		const int32_t seq = !orderRequest.IsEmpty() ? orderRequest.Seq : LastAcked(clientOrderId).OrderHeader.Seq;
 
 		// CME's echo is authority on the order's price/size (a trade's LastPx/LastQty are the fill's).
@@ -339,7 +377,7 @@ public:
 		{
 			status = Execution::OrderStateStatus::Done;
 			reason = Execution::OrderStateReason::Rejected;
-			OnOrderRejected(MakeHeader(clientOrderId, seq), Execution::OrderTargetAction::Create,
+			OnOrderRejected(MakeHeader(clientOrderId, seq, exchangeTimestamp), Execution::OrderTargetAction::Create,
 				Execution::OrderRejectedSource::Exchange, orderProfile, ReasonsFromCmeReject(report.OrdRejReason), RejectText(report.OrdRejReason, report.Text.ToString()));
 		}
 		else if constexpr (std::is_same_v<Report, ExecutionReportModify>)   // New / Modify: now working at the echoed price/size.
@@ -370,7 +408,7 @@ public:
 			}
 			OnFill(orderState, std::span<Execution::Fill>(fills, count));
 		}
-		else
+		else if constexpr (!std::is_same_v<Report, ExecutionReportReject>)
 			OnOrderState(orderState);
 	}
 
@@ -384,8 +422,9 @@ public:
 			return;
 		const Execution::OrderState acked = LastAcked(clientOrderId);
 		const OrderRequest orderRequest = _orderRequests.Take(report.OrderRequestID);
+		RecordWire(orderRequest, Tools::Timestamp(static_cast<int64_t>(report.TransactTime)), LatencyName::OrderReplyWire);
 		const int32_t seq = !orderRequest.IsEmpty() ? orderRequest.Seq : acked.OrderHeader.Seq;
-		constexpr Execution::OrderTargetAction action = std::is_same_v<Report, OrderCancelReject> ? Execution::OrderTargetAction::Cancel : Execution::OrderTargetAction::Amend;
+		const Execution::OrderTargetAction action = std::is_same_v<Report, OrderCancelReject> ? Execution::OrderTargetAction::Cancel : !orderRequest.IsEmpty() ? orderRequest.Action : Execution::OrderTargetAction::Replace;   // a modify echoes its own action: Replace or Reduce
 		const Execution::OrderProfile refused = !orderRequest.IsEmpty() ? orderRequest.OrderProfile : acked.OrderProfile;
 
 		OnOrderRejected(MakeHeader(clientOrderId, seq), action, Execution::OrderRejectedSource::Exchange, refused, ReasonsFromCmeReject(report.CxlRejReason), RejectText(report.CxlRejReason, report.Text.ToString()));
@@ -406,15 +445,16 @@ public:
 	}
 
 	// Settle an order the exchange has confirmed gone, named outside this instrument's own report flow — a mass cancel pulled it. It advances to Done off the state we last acked, so its price, size, filled quantity and exchange id all carry over untouched; only the status moves.
-	void OnOrderMassCancelled(Execution::OrderId clientOrderId, Tools::Timestamp exchangeTimestamp)
+	void OnOrderMassCancelled(Execution::OrderId clientOrderId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp nicTimestamp)
 	{
+		const ReportArrival reportArrival(_reportNicTimestamp, nicTimestamp);
 		const Execution::OrderState acked = LastAcked(clientOrderId);
 		if (acked.OrderHeader.OrderId != clientOrderId)
 			return;   // no longer ours to settle
 		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Canceled, acked.OrderProfile, acked.QuantityFilled, exchangeTimestamp, acked.ExchangeOrderId);
 	}
 
-	// Fail an order the exchange does not have — the reconcile after a reconnect asked, and this one was not in the answer. It is failed as a refused create, which frees its queue-tracker slot, and its state advances to Done in the same breath: an order that does not exist must not be left Active, or the strategy waits on it forever.
+	// Fail an order the exchange does not have — the reconcile after a reconnect asked, and this one was not in the answer. It is failed as a refused create, which frees its queue-tracker slot and makes the hub publish its Done (keeping its filled quantity and exchange order id): an order that does not exist must not be left Active, or the strategy waits on it forever.
 	void OnOrderSendFailed(Execution::OrderId clientOrderId)
 	{
 		const Execution::OrderState acked = LastAcked(clientOrderId);
@@ -423,19 +463,19 @@ public:
 		Tools::Bitset64 reason{};
 		reason.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ConnectionBroken));
 		OnOrderRejected(MakeHeader(clientOrderId, acked.OrderHeader.Seq), Execution::OrderTargetAction::Create, Execution::OrderRejectedSource::Server, acked.OrderProfile, reason, "not working at the exchange: cancelled on disconnect, or its request never arrived");
-		OnOrderState(clientOrderId, acked.OrderHeader.Seq, Execution::OrderStateStatus::Done, Execution::OrderStateReason::Rejected, acked.OrderProfile, acked.QuantityFilled, Tools::Timestamp(0), acked.ExchangeOrderId);
 	}
 
 private:
 	// ---- server events (named as the HFT library names them) ----
 
-	// One order header for a report; the client/strategy/instrument ids are packed in the client order id.
+	// One order header; the client/strategy/instrument ids are packed in the client order id. Its arrival time is the exchange message being reconciled (the adapter's wire stamp, or the software receive stamp on a kernel socket), or the moment it is made when the server itself originates it.
 	Execution::OrderHeader MakeHeader(uint64_t clientOrderId, int32_t seq, Tools::Timestamp exchangeTimestamp = Tools::Timestamp(0)) const
 	{
 		Execution::OrderHeader header{};
 		header.OrderId = clientOrderId;
 		header.Seq = seq;
 		header.ExchangeTimestamp = exchangeTimestamp;
+		header.NicTimestamp = _reportNicTimestamp.NanosSinceEpoch != 0 ? _reportNicTimestamp : Tools::Timestamp::UtcNow();
 		return header;
 	}
 

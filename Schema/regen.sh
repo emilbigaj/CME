@@ -11,9 +11,8 @@ schemaDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 env="${1:-Production}"
 
-# CME's PUBLIC schema-distribution account (documented under "Schema and Network
-# Configuration Distribution" on the CME wiki) — not a per-firm secret.
-ilinkUser='cmeconfig:G3t(0nnect3d'
+# CME's public configuration-distribution account, shared with the gateway-configuration fetch.
+source "$schemaDir/../Scripts/cme-config-account.sh"
 
 # Extract the schema version from the <messageSchema> tag ([^a-zA-Z] so semanticVersion doesn't match).
 extractVersion() { grep -o '<[^>]*messageSchema[^>]*>' "$1" | sed -nE 's/.*[^a-zA-Z]version="([0-9]+)".*/\1/p' | head -1; }
@@ -50,7 +49,7 @@ fetch()
     rm -f "$tmp"
 }
 
-fetch "sftp://sftpng.cmegroup.com/MSGW/$env/Templates/ilinkbinary.xml" "$ilinkUser" \
+fetch "sftp://sftpng.cmegroup.com/MSGW/$env/Templates/ilinkbinary.xml" "$cmeConfigAccount" \
       'package="iLinkBinary" id="8"' "$schemaDir/ilinkbinary.xml"
 
 fetch "ftp://ftp.cmegroup.com/SBEFix/$env/Templates/templates_FixBinary.xml" "-" \

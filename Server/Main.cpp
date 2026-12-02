@@ -14,7 +14,6 @@
 //   CmeServer <NewRelease|Cert|Production>
 
 #include "CmeServer.hpp"
-#include "Context.hpp"
 #include "ZfConnection.hpp"
 #include "EfViReceiver.hpp"
 #include "AlertManager.hpp"
@@ -23,10 +22,13 @@
 #include <magic_enum.hpp>
 
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
+#include <vector>
 
 int main(int argc, char** argv)
 {
@@ -37,7 +39,7 @@ int main(int argc, char** argv)
 		return 2;
 	}
 
-	Provider::Clock::Mode = Provider::ClockMode::Realtime;
+	Tools::Clock::SetMode(Tools::ClockMode::Realtime);
 
 	try
 	{
@@ -48,8 +50,9 @@ int main(int argc, char** argv)
 		// Step 2: Settings — the environment's own file, then everything it stages beside it.
 		Server::CmeServerConfig config = Server::CmeServerConfig::Load(*environment);
 		std::cout << "CmeServer settings: " << config.ToString() << "\n";
+		Server::StageExchangeRates(config);
 		Server::MarketSegmentAllocations marketSegmentAllocations = Server::MarketSegmentAllocations::Load(config.GetMarketSegmentAllocationsFilePath());
-		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.GetILink3ConfigFilePath());
+		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.GetILink3ConfigFilePath(), config.GetMsgwConfigFilePath());
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.GetSecDefFilePath());
 		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(config.GetMDP3ConfigFilePath());
 
@@ -88,12 +91,23 @@ int main(int argc, char** argv)
 			alertManager.OnOrderRejected(orderRejected, message);
 		};
 
-		// Step 6: Open the order sessions, join the market-data feeds, start the pinned per-segment threads.
-		cmeServer->Start();
+		// Step 6: Open the order sessions, join the market-data feeds, start the pinned per-segment threads. A start that fails is alerted before it is fatal: the operator must hear it, not just whoever is watching this console.
+		try
+		{
+			cmeServer->Start();
+		}
+		catch (const std::exception& error)
+		{
+			alertManager.OnException(error);
+			std::this_thread::sleep_for(std::chrono::seconds(2));   // the alert leaves on its own thread; give it the moment it needs before the process goes
+			throw;
+		}
 		std::cout << "CmeServer running (" << config.ILink3Transport << " transport). Ctrl+C stops." << std::endl;
 
-		// Step 7: Stop cleanly when Tools::Application catches Ctrl+C (it installs the handlers), then park the main thread until it does.
-		Tools::Application::AddExitAction("CmeServer.Stop", [&cmeServer]()
+		// Step 7: Stop cleanly when Tools::Application catches Ctrl+C (it installs the handlers), then park the main thread until it does. Priority 1, ahead of the
+		// library's own exit actions (all 0, in no set order): the trading threads are joined and the orders pulled before the client rings are disposed, and the
+		// message-efficiency counts are posted before the audit link closes.
+		Tools::Application::AddExitAction("CmeServer.Stop", 1, [&cmeServer]()
 		{
 			std::cout << "CmeServer stopping..." << std::endl;
 			cmeServer->Stop();

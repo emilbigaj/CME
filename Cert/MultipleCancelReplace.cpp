@@ -37,17 +37,17 @@ static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::Cme
 
 	// Steps 3-8: Three replaces — quantity only, price only, then both — each acknowledged with a Modify.
 	Cert::Step(3, "replace changing the quantity (2 -> 3)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 3, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.Operator, /*orderRequestId*/ 6002, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 3, instrument.PriceMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 6002, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 10))
 		return 1;
 	Cert::Step(5, "replace changing the price (one tick up)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 3, instrument.PriceMantissa + instrument.TickMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.Operator, /*orderRequestId*/ 6003, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 3, instrument.PriceMantissa + instrument.TickMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 6003, config.Parties.Location)))
 		return 1;
 	if (!Cert::PollFor(gateway, 10))
 		return 1;
 	Cert::Step(7, "replace changing price and quantity (two ticks up, 3 -> 4)");
-	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 4, instrument.PriceMantissa + 2 * instrument.TickMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.Operator, /*orderRequestId*/ 6004, config.Parties.Location)))
+	if (!gateway.SendOrder(ILink3::NewReplace(instrument.SecurityId, ILink3::SideReq::Buy, printer.LastOrderId, /*quantity*/ 4, instrument.PriceMantissa + 2 * instrument.TickMantissa, ILink3::TimeInForce::Day, /*clientOrderId*/ 6001, config.Parties.AlgoOperatorId, /*orderRequestId*/ 6004, config.Parties.Location)))
 		return 1;
 
 	// Step 9: The venue fills the final shape; hold for the Trade Outright.

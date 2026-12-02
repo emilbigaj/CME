@@ -7,6 +7,7 @@ add_library(ServerLib STATIC
 	"CmeServer.hpp"
 	"CmeServerConfig.hpp"
 	"MarketSegmentAllocation.hpp"
+	"Schedule.hpp"
 )
 
 # ILink3Lib brings the gateway/router/logger and (through it) the HFT Provider seam; SecDefLib

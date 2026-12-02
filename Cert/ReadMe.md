@@ -93,3 +93,51 @@ gap-and-recovery scenario). Everything drives the production MarketSegmentGatewa
       (schedule linked from the interview's red note).
 - [ ] Optional, not needed to start: full CmeServer on Cert (CmeServer.json + allocations
       migration to ChannelIds schema + Cert channel map) — only if we want GUI-driven tests.
+
+## Audit trail suite (AutoCert+ purpose "Audit Trail for iLink 3 CSV", application system CelerityAT 1.0)
+
+What the portal actually does (found 2026-09-17, against the manual `../autocert-audit-trail-ilink3.pdf`):
+the validator is file-only; it knows contracts by **exchange symbol** (a SecurityID, the wiki's tag 48,
+is "Invalid instrument"); it accepts only the message types of the checked functionalities, so a
+reject row (8--8, j) anywhere fails the upload; and its contract reference is the **Cert** universe
+(ESZ6 from New Release was invalid, 0DEH5 valid). So the flows run on **Cert segment 99**, where
+there is no self-match prevention and cancel-on-disconnect is on: each program rests two sells of 1
+a tick apart as its own liquidity, then takes them — more than the first level's size for a partial
+fill that rests (New Order) or is killed (FAK), one order through both levels for partial-then-full
+(spread) — or rests one tick off them (modification, mass cancel), and pulls its leftovers with a
+session-scoped mass cancel before closing. On New Release the same programs read the live top of
+book instead (firm-level self-match prevention there cancels our own crosses, and a curve band
+rejects prices off the market). Each run renders the day's audit trail from the wire logs to
+`<environment>/AuditTrail/<date>.csv`, contracts by symbol from the newest staged secdef, and
+prints the path. Upload a copy without reject rows, then START TEST (the button appears once a
+file is loaded). One failed test means all must be retaken, with a newly named file.
+
+    B=build/alma-linux-10-debug/Cert; C=/mnt/S/CME/Cert/Config/ILink3.json
+    $B/AuditTrailPartyDetails      $C 99 0
+    $B/AuditTrailNewOrder          $C 99 0 0DEH5
+    $B/AuditTrailFillAndKill       $C 99 0 0DEH5
+    $B/AuditTrailOrderModification $C 99 0 0DEH5
+    $B/AuditTrailMassOrderCancel   $C 99 0 0DEH5
+    $B/AuditTrailSpreadOrder       $C 99 0 26531
+
+| Audit trail test | Program | Flow |
+|---|---|---|
+| New Order | AuditTrailNewOrder | own sells rest; buy 6 at the first: D, 8--0, 8--1, F, 8--4 |
+| Order on spread instruments | AuditTrailSpreadOrder | own sells rest; buy 2 through both: D, 8--0, 8--1 spread + legs, 8--2 spread + legs |
+| Fill and Kill Orders | AuditTrailFillAndKill | own sells rest; FAK buy 6: D (qualifier 3), 8--0, 8--1, 8--C |
+| Order Modification Request | AuditTrailOrderModification | rest a tick off the top: D, 8--0, G, 8--5, G, 8--5 |
+| Mass Order Cancel | AuditTrailMassOrderCancel | two resting: D, D, 8--0, 8--0, CA--9, BZ--9 per cancelled order |
+| Party Details Definition Request | AuditTrailPartyDetails | CX on the Service Gateway |
+
+Part one passed on September 17, 2026. **Part two is the production sample**: within 10 days of the
+first production business message, email `audittrail@cmegroup.com` one continuous CSV for one iLink
+session covering one trade date, timestamps sequential in UTC, with the CX registration its messages
+reference (sent on the Service Gateway, possibly on an earlier day), rejects kept, nothing in
+scientific notation. An iLink session is the Session ID, which logs on to every market segment
+gateway separately (each connection its own UUID and sequence stream), so `all` renders the whole
+session and a segment list narrows it to those connections. The trade date runs 17:00 Chicago the
+day before to 17:00 Chicago on the date, read across both UTC log files; rows are ordered by the
+Sending Timestamps column they show (CME's send clock for what we received), so a reply that
+overtook our own send by its stamp does not break the sequence.
+
+    build/alma-linux-10-debug/AuditTrail/AuditTrail /mnt/S/CME/Production/Config/ILink3.json 2026-09-25 /mnt/S/CME/Production/AuditTrail/2026-09-25.csv - all

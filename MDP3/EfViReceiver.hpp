@@ -69,7 +69,7 @@ public:
 	uint64_t Discards = 0;
 	uint64_t Unparsed = 0;
 
-	// The adapter's arrival stamp for the packet Recv just returned (0 when it cannot stamp); still precise as relative times when the clock is not disciplined to absolute.
+	// The adapter's arrival stamp for the packet Recv just returned: zero when the adapter cannot stamp.
 	Tools::Timestamp LastNicTimestamp;
 
 	// Join a multicast group on the interface with the given address; receiving never blocks.

@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <iostream>
 #include <sstream>
+#include <algorithm>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -57,7 +59,8 @@ namespace
 	// The one row a line renders to; a line that renders to none or several fails here.
 	AuditTrail::Row RowOf(AuditTrail::AuditTrailWriter& writer, std::string_view line, int32_t marketSegmentId = 99)
 	{
-		const std::vector<AuditTrail::Row> rows = writer.RowsOf(AuditTrail::LoggedMessage::Parse(line, marketSegmentId));
+		static const AuditTrail::Symbols symbols{{10588, "0DEH5"}, {26531, "0DEH5-0DEM5"}};
+		const std::vector<AuditTrail::Row> rows = writer.RowsOf(AuditTrail::LoggedMessage::Parse(line, marketSegmentId, symbols));
 		CheckEqual("rows rendered", std::to_string(rows.size()), "1");
 		return rows.empty() ? AuditTrail::Row{} : rows.front();
 	}
@@ -79,11 +82,18 @@ int main()
 	CheckEqual("header first columns", header.substr(0, 59), "Sending Timestamps,Message Direction,Operator ID,Session ID");
 	CheckEqual("header column count", std::to_string(std::count(header.begin(), header.end(), ',') + 1), "54");
 
+	// Step 0b: A trade date's window: 17:00 Chicago the day before to 17:00 Chicago on the day, in UTC (Chicago is UTC-5 in September).
+	{
+		const auto [open, close] = Server::CmeTradeDateWindow(Tools::Timestamp::FromString("2026-09-22", "%Y-%m-%d"));
+		CheckEqual("trade date opens", open.ToString().substr(0, 19), "2026-09-21 22:00:00");
+		CheckEqual("trade date closes", close.ToString().substr(0, 19), "2026-09-22 22:00:00");
+	}
+
 	// A writer for the certification session; the session id is the config's.
 	ILink3::ILink3Config config;
 	config.Environment = ILink3::Environment::Cert;
 	config.SessionID = std::string("ABC");
-	AuditTrailWriter writer(config);
+	AuditTrailWriter writer(config, Symbols{{10588, "0DEH5"}, {26531, "0DEH5-0DEM5"}});
 
 	// Step 1: The order's own request: D, our direction, CME's codes for side, type and qualifier, the price as decimal, blanks for nulls.
 	std::cout << "NewOrderSingle (D):\n";
@@ -94,7 +104,7 @@ int main()
 	CheckEqual("Session ID", row[Column::SessionId], "ABC");
 	CheckEqual("Manual Order Indicator", row[Column::ManualOrderIndicator], "0");
 	CheckEqual("Message Type", row[Column::MessageType], "D");
-	CheckEqual("Instrument", row[Column::Instrument], "10588");
+	CheckEqual("Instrument (by symbol)", row[Column::Instrument], "0DEH5");
 	CheckEqual("Order Flow ID", row[Column::OrderFlowId], "1000-1");
 	CheckEqual("CME Globex Order ID (none yet)", row[Column::GlobexOrderId], "");
 	CheckEqual("Client Order ID", row[Column::ClientOrderId], "1000");
@@ -200,13 +210,13 @@ int main()
 	std::cout << "ExecutionReportTradeSpread and Leg (8--2):\n";
 	row = RowOf(writer, TradeSpreadLine);
 	CheckEqual("Message Type", row[Column::MessageType], "8--2");
-	CheckEqual("Instrument (the spread)", row[Column::Instrument], "26531");
+	CheckEqual("Instrument (the spread, by symbol)", row[Column::Instrument], "0DEH5-0DEM5");
 	CheckEqual("Fill Price", row[Column::FillPrice], "101");
 	CheckEqual("Aggressor Flag", row[Column::AggressorFlag], "1");
 	CheckEqual("Order Flow ID", row[Column::OrderFlowId], "4002-1");
 	row = RowOf(writer, TradeSpreadLegLine);
 	CheckEqual("Message Type", row[Column::MessageType], "8--2");
-	CheckEqual("Instrument (the leg)", row[Column::Instrument], "10588");
+	CheckEqual("Instrument (the leg, by symbol)", row[Column::Instrument], "0DEH5");
 	CheckEqual("Fill Price", row[Column::FillPrice], "36480");
 	CheckEqual("Order Flow ID", row[Column::OrderFlowId], "4002-1");
 
@@ -218,7 +228,7 @@ int main()
 	CheckEqual("Order Request ID (64-bit, exact)", row[Column::OrderRequestId], "1642491470135705599");
 	CheckEqual("Buy/Sell Indicator (null)", row[Column::BuySellIndicator], "");
 	CheckEqual("Order Flow ID (not a mass action column)", row[Column::OrderFlowId], "");
-	const std::vector<Row> cancelled = writer.RowsOf(LoggedMessage::Parse(OrderMassActionReportLine, 99));
+	const std::vector<Row> cancelled = writer.RowsOf(LoggedMessage::Parse(OrderMassActionReportLine, 99, Symbols{}));
 	CheckEqual("rows, one per cancelled order", std::to_string(cancelled.size()), "3");
 	CheckEqual("Message Type", cancelled.front()[Column::MessageType], "BZ--9");
 	CheckEqual("Processed Entries", cancelled.front()[Column::ProcessedEntries], "3");
@@ -246,20 +256,78 @@ int main()
 
 	// Step 11: The session layer has no rows.
 	std::cout << "Sequence (session layer):\n";
-	CheckEqual("rows", std::to_string(writer.RowsOf(LoggedMessage::Parse(SequenceLine, 99)).size()), "0");
+	CheckEqual("rows", std::to_string(writer.RowsOf(LoggedMessage::Parse(SequenceLine, 99, Symbols{})).size()), "0");
 
 	// Step 12: A whole recorded day, when this box has the certification logs: the file path end to end.
 	const std::filesystem::path certConfig = "/mnt/S/CME/Cert/Config/ILink3.json";
 	if (std::filesystem::exists(certConfig))
 	{
 		std::cout << "Recorded day 2026-09-16 from the certification logs:\n";
-		AuditTrailWriter dayWriter(ILink3::ILink3Config::Load(certConfig));
+		AuditTrailWriter dayWriter(ILink3::ILink3Config::Load(certConfig), Symbols{});
 		std::ostringstream csv;
 		dayWriter.Write(Tools::Timestamp::FromString("2026-09-16", "%Y-%m-%d"), csv);
 		const std::string text = csv.str();
 		const auto lineCount = std::count(text.begin(), text.end(), '\n');
 		CheckEqual("more rows than the day's 2550 fills", std::to_string(lineCount > 2550), "1");
 		std::cout << text.substr(0, text.find('\n', text.find('\n') + 1) + 1);
+
+		// Step 13: The production sample on the recorded logs. Trade date 2026-09-16 opens 2026-09-15 22:00 UTC, so the Service Gateway's sample spans two UTC log files (9 registrations, in one time order, none doubled by the registration search); the order session's sample carries one CX row for every registration id its rows reference, and so do both gateways sampled together.
+		std::cout << "Production sample, trade date 2026-09-16, Service Gateway session (segment 12):\n";
+		const auto sample = [&](std::vector<int32_t> marketSegmentIds)
+		{
+			std::ostringstream out;
+			dayWriter.WriteProductionSample(Tools::Timestamp::FromString("2026-09-16", "%Y-%m-%d"), marketSegmentIds, out);
+			std::vector<std::vector<std::string>> rows;
+			std::istringstream lines(out.str());
+			for (std::string line; std::getline(lines, line);)
+			{
+				std::vector<std::string> cells;
+				std::istringstream fields(line);
+				for (std::string cell; std::getline(fields, cell, ',');)
+					cells.push_back(cell);
+				rows.push_back(cells);
+			}
+			rows.erase(rows.begin());
+			return rows;
+		};
+		const auto cell = [](const std::vector<std::string>& cells, Column column) { return cells[magic_enum::enum_integer(column)]; };
+		const auto sequential = [&](const std::vector<std::vector<std::string>>& rows) { return std::is_sorted(rows.begin(), rows.end(), [&](const auto& a, const auto& b) { return cell(a, Column::SendingTimestamps) < cell(b, Column::SendingTimestamps); }); };
+		const std::vector<std::vector<std::string>> serviceRows = sample({12});
+		CheckEqual("rows (the window's registrations, from both files, once each)", std::to_string(serviceRows.size()), "9");
+		CheckEqual("first row is from the earlier UTC file", cell(serviceRows.front(), Column::SendingTimestamps).substr(0, 11), "20260915-22");
+		CheckEqual("last row is from the trade date's UTC file", cell(serviceRows.back(), Column::SendingTimestamps).substr(0, 9), "20260916-");
+		CheckEqual("timestamps sequential", std::to_string(sequential(serviceRows)), "1");
+
+		std::cout << "Production sample, trade date 2026-09-16, order session (segment 99):\n";
+		const std::vector<std::vector<std::string>> orderRows = sample({99});
+		std::set<std::string> referenced, registered;
+		for (const std::vector<std::string>& cells : orderRows)
+			if (const std::string id = cell(cells, Column::PartyDetailsListRequestId); !id.empty())
+				(cell(cells, Column::MessageType) == "CX" ? registered : referenced).insert(id);
+		CheckEqual("every referenced registration id has its CX row", std::to_string(referenced == registered), "1");
+		CheckEqual("one CX row per registration", std::to_string(std::count_if(orderRows.begin(), orderRows.end(), [&](const auto& cells) { return cell(cells, Column::MessageType) == "CX"; })), std::to_string(registered.size()));
+		CheckEqual("timestamps sequential", std::to_string(sequential(orderRows)), "1");
+		CheckEqual("the day's business rows are all there (2550 fills and more)", std::to_string(orderRows.size() > 2550), "1");
+
+		std::cout << "Production sample, trade date 2026-09-16, both gateways together (as \"all\" samples them):\n";
+		const std::vector<std::vector<std::string>> bothRows = sample({12, 99});
+		std::set<std::string> bothRegistered;
+		for (const std::vector<std::string>& cells : bothRows)
+			if (cell(cells, Column::MessageType) == "CX")
+				bothRegistered.insert(cell(cells, Column::PartyDetailsListRequestId));
+		CheckEqual("one CX row per registration, the Service Gateway's window not doubled by the search", std::to_string(std::count_if(bothRows.begin(), bothRows.end(), [&](const auto& cells) { return cell(cells, Column::MessageType) == "CX"; })), std::to_string(bothRegistered.size()));
+
+		// Step 14: A day with orders sent while a CME message was in flight (2026-09-14): the file shows CME's send clock, and is ordered by it, so it still runs sequentially.
+		std::cout << "Production sample, trade date 2026-09-14, order session (segment 99), sends inside CME transit:\n";
+		std::ostringstream inflight;
+		dayWriter.WriteProductionSample(Tools::Timestamp::FromString("2026-09-14", "%Y-%m-%d"), {99}, inflight);
+		std::vector<std::string> stamps;
+		std::istringstream inflightLines(inflight.str());
+		for (std::string line; std::getline(inflightLines, line);)
+			stamps.push_back(line.substr(0, line.find(',')));
+		stamps.erase(stamps.begin());
+		CheckEqual("rows", std::to_string(stamps.size() > 100), "1");
+		CheckEqual("timestamps sequential", std::to_string(std::is_sorted(stamps.begin(), stamps.end())), "1");
 	}
 
 	std::cout << (g_failures == 0 ? "\nALL PASSED\n" : "\n" + std::to_string(g_failures) + " FAILED\n");

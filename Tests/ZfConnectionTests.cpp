@@ -1,10 +1,10 @@
 // Exercises the kernel-bypass connection against a real wire: connect to the given address,
 // say exactly how far it got (established, refused, or timed out), and close. Even a refusal
 // is a full-path proof — the connection request left through the Solarflare port and the
-// answer came back through it, all in user space. The Solarflare interface comes from the
-// ZF_ATTR environment variable, exactly as it will in production.
+// answer came back through it, all in user space. The Solarflare port is the one the kernel
+// routes the address over, exactly as in production (ZF_ATTR may still set other attributes).
 //
-//   ZF_ATTR="interface=p513p1" ZfTcp <ip> <port> [connectTimeoutMs=2000]
+//   ZfTcp <ip> <port> [connectTimeoutMs=2000]
 
 #include "ZfConnection.hpp"
 

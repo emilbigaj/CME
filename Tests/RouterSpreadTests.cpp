@@ -3,8 +3,10 @@
 // the spread order state with three fills in booking order — the spread's own, then each leg's —
 // and no state on its own — each leg fill booked to the leg's own instrument (the spread order
 // id with only its instrument id overwritten, its generation kept as the back-link), priced in the
-// leg's tick scale, signed by its LegSide. No network: the router's receive path never touches the
-// gateway, so a null gateway is enough.
+// leg's tick scale, signed by its LegSide — every event carrying the report's arrival stamp, since the
+// server keeps whatever stamp it is handed. Then a refusal the router makes itself, stamped when it is
+// made rather than with the client's send time. No network: neither path touches the gateway, so a null
+// gateway is enough.
 //
 //   RouterSpreadTests   (no arguments)
 
@@ -57,7 +59,7 @@ int main()
 	// Step 1: A spread router with its two legs — spread instrument 7 / SecurityID 5000, long leg
 	// instrument 3 / SecurityID 100, short leg instrument 4 / SecurityID 200; every scale a 0.25
 	// display tick at display factor 0.01, so one tick is 25e9 wire units.
-	InstrumentRouter router(/*instrumentId*/ 7, /*securityId*/ 5000, /*gateway*/ nullptr, /*tickSize*/ 0.25, /*displayFactor*/ 0.01, "OP", "LOC");
+	InstrumentRouter router(/*instrumentId*/ 7, /*securityId*/ 5000, /*gateway*/ nullptr, /*tickSize*/ 0.25, /*displayFactor*/ 0.01, /*algoOperatorId*/ "OP", /*manualOperatorId*/ "MANUAL", /*location*/ "LOC");
 	router.SetSpreadLegs(/*longSecurityId*/ 100, /*longInstrumentId*/ 3, /*displayFactor*/ 0.01, /*shortSecurityId*/ 200, /*shortInstrumentId*/ 4, /*displayFactor*/ 0.01);
 
 	std::vector<Execution::Fill> fills;
@@ -116,6 +118,7 @@ int main()
 	message.BlockLength = ExecutionReportTradeSpread::BlockLength;
 	message.Body = buffer;
 	message.TotalLength = offset;
+	message.NicTimestamp = Tools::Timestamp(1'790'000'000'123'456'789LL);   // the arrival the gateway stamped
 
 	// Step 4: Feed it and check the three events fall out.
 	router.OnBusinessMessage(message);
@@ -151,6 +154,32 @@ int main()
 		Check("spread status done", static_cast<int>(states[0].OrderStateStatus), static_cast<int>(Execution::OrderStateStatus::Done));
 		Check("spread ticks", states[0].OrderProfile.Ticks, 20);
 		Check("spread filled", states[0].QuantityFilled, 3);
+	}
+
+	std::cout << "Arrival stamps (the report's, on the state and every fill):\n";
+	if (states.size() == 1)
+		Check("state stamp", states[0].OrderHeader.NicTimestamp.NanosSinceEpoch, message.NicTimestamp.NanosSinceEpoch);
+	for (const Execution::Fill& fill : fills)
+		Check("fill stamp", fill.OrderHeader.NicTimestamp.NanosSinceEpoch, message.NicTimestamp.NanosSinceEpoch);
+
+	// Step 5: A target the router refuses itself (an auction time in force has no Globex equivalent), sent with an old client stamp: the rejection is stamped when it is made.
+	std::cout << "Router refusal:\n";
+	std::vector<Execution::OrderRejected> rejections;
+	router.OrderRejected = [&](const Execution::OrderRejected& orderRejected, const std::string&) { rejections.push_back(orderRejected); };
+	Execution::OrderTarget orderTarget{};
+	orderTarget.OrderHeader.OrderId = spreadOrderId;
+	orderTarget.OrderHeader.Seq = 4;
+	orderTarget.OrderHeader.NicTimestamp = Tools::Timestamp(1'000'000'000LL);   // the client's send time
+	orderTarget.OrderTargetAction = Execution::OrderTargetAction::Create;
+	orderTarget.TimeInForce = Execution::TimeInForce::OpeningAuction;
+	const Tools::Timestamp beforeRefusal = Tools::Timestamp::UtcNow();
+	router.OnOrderTarget(orderTarget);
+	Check("rejection count", rejections.size(), size_t{1});
+	if (rejections.size() == 1)
+	{
+		Check("rejected order", static_cast<uint64_t>(rejections[0].OrderHeader.OrderId), static_cast<uint64_t>(spreadOrderId));
+		Check("rejected seq", rejections[0].OrderHeader.Seq, 4);
+		Check("stamped when refused", rejections[0].OrderHeader.NicTimestamp.NanosSinceEpoch >= beforeRefusal.NanosSinceEpoch, true);
 	}
 
 	std::cout << (g_failures == 0 ? "\nPASS\n" : "\nFAIL\n");

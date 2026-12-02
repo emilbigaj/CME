@@ -10,6 +10,8 @@ Transport staging: bring up FIXP/SBE on Onload sockets first (correctness + cert
 
 Environments are config-driven: New Release (cert) and Production, one build.
 
+Build targets: the default build (the editor's Build button, `cmake --build <tree>`) is what production runs — the libraries, CmeServer and AuditTrail. The test and certification programs are built by purpose: `--target OfflineTests` (files and recordings only), `--target NewReleaseTests` (a live gateway, feed or adapter), `--target CertTests` (AutoCert+ scripts), or one program by name; each purpose is also a build preset (Production, Offline tests, New Release tests, Cert tests, per configure preset).
+
 Version control:
 - Repo: https://github.com/emilbigaj/CME  (branch: master)
 - Clone: git clone https://github.com/emilbigaj/CME.git

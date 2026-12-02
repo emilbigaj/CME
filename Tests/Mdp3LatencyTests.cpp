@@ -151,7 +151,7 @@ int main(int argc, char** argv)
 		};
 		for (const SecDef::SecDef* instrument : instruments)
 		{
-			builder.Subscribe(instrument->SecurityID(), static_cast<int32_t>(books.size()), instrument->InstrumentHeader128.AsInstrumentHeader().TickSize, instrument->DisplayFactor(), instrument->MarketDepth);
+			builder.Subscribe(instrument->SecurityID(), static_cast<int32_t>(books.size()), instrument->InstrumentHeader256.AsInstrumentHeader().TickSize, instrument->DisplayFactor(), instrument->MarketDepth);
 			books.push_back(std::make_unique<Data::MarketByPrice64>());
 		}
 		std::vector<Sample> samples;
@@ -165,7 +165,7 @@ int main(int argc, char** argv)
 			books[static_cast<size_t>(tick.TickHeader.InstrumentId)]->TrySet(span);
 			samples.push_back(Sample{nicNanos, receiveNanos, Tools::Timestamp::UtcNow().NanosSinceEpoch, false});
 		};
-		builder.OnTrade = [&](const Data::Trade&)
+		builder.OnTrade = [&](const Data::Trade&, std::span<const uint8_t>)
 		{
 			samples.push_back(Sample{nicNanos, receiveNanos, Tools::Timestamp::UtcNow().NanosSinceEpoch, true});
 		};

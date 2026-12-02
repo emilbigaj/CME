@@ -7,8 +7,8 @@ add_library(AuditTrailLib STATIC
 	"AuditTrail.hpp"
 )
 
-# The wire log's layout and JSON shape come from ILink3Lib (CmeLogger, the schema, the config).
-target_link_libraries(AuditTrailLib PUBLIC ILink3Lib)
+# The wire log's layout and JSON shape come from ILink3Lib; the trade date's window from ServerLib's config.
+target_link_libraries(AuditTrailLib PUBLIC ILink3Lib ServerLib)
 
 # Anyone linking AuditTrailLib can #include "AuditTrail.hpp".
 target_include_directories(AuditTrailLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

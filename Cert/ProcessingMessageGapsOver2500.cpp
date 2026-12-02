@@ -15,7 +15,7 @@
 static int Run(ILink3::ILink3Config config, int32_t marketSegmentId, ILink3::CmeLoggerManager& loggerManager, ILink3::CmeLogger& logger, int waitSeconds, const std::vector<std::string>& extraArgs)
 {
 	return Cert::RunOrderGapScenario(std::move(config), marketSegmentId, loggerManager, logger, waitSeconds, extraArgs,
-		/*orderCount*/ 3, /*quantity*/ 850, ILink3::TimeInForce::Day, /*keepAliveMs — 30s, as on 2026-09-14 09:18*/ 30000, /*holdSeconds — run for 10 minutes*/ 600, /*orderSpacingSeconds — 5s apart*/ 5);
+		/*orderCount*/ 3, /*quantity*/ 850, ILink3::TimeInForce::Day, /*keepAliveMs — the portal asks for at least 30s on this test*/ 30000, /*holdSeconds — run for 10 minutes*/ 600, /*orderSpacingSeconds — 5s apart*/ 5);
 }
 
 int main(int argc, char** argv)

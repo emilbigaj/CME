@@ -1,0 +1,60 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build Production",
+            "type": "cmake",
+            "command": "build",
+            "targets": [
+                "Production"
+            ],
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        },
+        {
+            "label": "Build OfflineTests",
+            "type": "cmake",
+            "command": "build",
+            "targets": [
+                "OfflineTests"
+            ],
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": "build"
+        },
+        {
+            "label": "Build NewReleaseTests",
+            "type": "cmake",
+            "command": "build",
+            "targets": [
+                "NewReleaseTests"
+            ],
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": "build"
+        },
+        {
+            "label": "Build CertTests",
+            "type": "cmake",
+            "command": "build",
+            "targets": [
+                "CertTests"
+            ],
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": "build"
+        }
+    ]
+}

@@ -342,8 +342,8 @@ def emit_fixed_block(name, block_length, layout, constants, header_lines, out):
 
 def emit_group_entry(s, message_name, group, out):
     """Emit the per-entry struct for one repeating group, named <Message>_<Group>. Returns
-    (groupName, entryStructName, entryBlockLength). Nested groups/data inside an entry are not
-    modelled yet -- flagged in a comment."""
+    (groupName, entryStructName, entryBlockLength, dimensionType). Nested groups/data inside an
+    entry are not modelled yet -- flagged in a comment."""
     group_name = ident(group.get('name'))
     entry_name = f'{message_name}_{group_name}'
     block_length = int(group.get('blockLength'))
@@ -355,12 +355,14 @@ def emit_group_entry(s, message_name, group, out):
         out.append(f'// NOTE: nested {skipped} inside this entry is not modelled yet')
     header = [f'static constexpr uint16_t BlockLength = {block_length};']
     emit_fixed_block(entry_name, block_length, layout, constants, header, out)
-    return group_name, entry_name, block_length
+    return group_name, entry_name, block_length, group.get('dimensionType', 'groupSize')
 
 
 def emit_message_reader(message_name, group_infos, out):
     """Emit a reader that walks a message's repeating groups in order. Groups are laid out one
-    after another past the root block, so each group starts where the previous one ended."""
+    after another past the root block, so each group starts where the previous one ended. A
+    group's dimension header is the three-byte groupSize unless the schema says groupSize8Byte
+    (the MDP 3.0 order-id groups), which the reader must be told or it reads a pad byte as the count."""
     reader = message_name + 'Groups'
     out.append(f'// Walks the repeating groups of a {message_name} in wire order.')
     out.append(f'struct {reader}')
@@ -368,9 +370,12 @@ def emit_message_reader(message_name, group_infos, out):
     out.append('\tconst uint8_t* Root;   // start of the message body (the root block)')
     out.append(f'\tstatic {reader} Of(const {message_name}& message) {{ return {{reinterpret_cast<const uint8_t*>(&message)}}; }}')
     prev = None
-    for group_name, entry_name, _ in group_infos:
+    for group_name, entry_name, _, dimension_type in group_infos:
         start = f'Root + {message_name}::BlockLength' if prev is None else f'{prev}().End()'
-        out.append(f'\tSbe::GroupReader<{entry_name}> {group_name}() const {{ return Sbe::GroupReader<{entry_name}>({start}); }}')
+        if dimension_type not in ('groupSize', 'groupSize8Byte'):
+            raise SystemExit(f'{message_name}.{group_name}: unsupported group dimensionType {dimension_type}')
+        reader_type = f'Sbe::GroupReader<{entry_name}, Sbe::GroupSize8Byte>' if dimension_type == 'groupSize8Byte' else f'Sbe::GroupReader<{entry_name}>'
+        out.append(f'\t{reader_type} {group_name}() const {{ return {reader_type}({start}); }}')
         prev = group_name
     out.append('};')
     out.append('')
@@ -390,7 +395,7 @@ def emit_to_json_with_groups(message_name, group_infos, out):
     out.append('\t\tline.pop_back();   // reopen the root object to append the groups')
     out.append("\tbool needComma = !line.empty() && line.back() != '{';")
     out.append(f'\tauto groups = {message_name}Groups::Of(message);')
-    for group_name, _entry_name, _ in group_infos:
+    for group_name, _entry_name, _, _ in group_infos:
         out.append(f'\tline += needComma ? ",\\"{group_name}\\":[" : "\\"{group_name}\\":[";')
         out.append('\tneedComma = true;')
         out.append('\t{')

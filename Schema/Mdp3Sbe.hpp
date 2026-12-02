@@ -665,7 +665,7 @@ struct MDIncrementalRefreshBookGroups
 	const uint8_t* Root;   // start of the message body (the root block)
 	static MDIncrementalRefreshBookGroups Of(const MDIncrementalRefreshBook& message) { return {reinterpret_cast<const uint8_t*>(&message)}; }
 	Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries> NoMDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries>(Root + MDIncrementalRefreshBook::BlockLength); }
-	Sbe::GroupReader<MDIncrementalRefreshBook_NoOrderIDEntries> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBook_NoOrderIDEntries>(NoMDEntries().End()); }
+	Sbe::GroupReader<MDIncrementalRefreshBook_NoOrderIDEntries, Sbe::GroupSize8Byte> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBook_NoOrderIDEntries, Sbe::GroupSize8Byte>(NoMDEntries().End()); }
 };
 
 // MDIncrementalRefreshOrderBook47  (template 47, blockLength 11, semanticType "X")
@@ -780,7 +780,7 @@ struct MDIncrementalRefreshTradeSummaryGroups
 	const uint8_t* Root;   // start of the message body (the root block)
 	static MDIncrementalRefreshTradeSummaryGroups Of(const MDIncrementalRefreshTradeSummary& message) { return {reinterpret_cast<const uint8_t*>(&message)}; }
 	Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoMDEntries> NoMDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoMDEntries>(Root + MDIncrementalRefreshTradeSummary::BlockLength); }
-	Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoOrderIDEntries> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoOrderIDEntries>(NoMDEntries().End()); }
+	Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoOrderIDEntries, Sbe::GroupSize8Byte> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummary_NoOrderIDEntries, Sbe::GroupSize8Byte>(NoMDEntries().End()); }
 };
 
 // MDIncrementalRefreshDailyStatistics49  (template 49, blockLength 11, semanticType "X")
@@ -2228,7 +2228,7 @@ struct MDIncrementalRefreshBookLongQtyGroups
 	const uint8_t* Root;   // start of the message body (the root block)
 	static MDIncrementalRefreshBookLongQtyGroups Of(const MDIncrementalRefreshBookLongQty& message) { return {reinterpret_cast<const uint8_t*>(&message)}; }
 	Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoMDEntries> NoMDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoMDEntries>(Root + MDIncrementalRefreshBookLongQty::BlockLength); }
-	Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoOrderIDEntries> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoOrderIDEntries>(NoMDEntries().End()); }
+	Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoOrderIDEntries, Sbe::GroupSize8Byte> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshBookLongQty_NoOrderIDEntries, Sbe::GroupSize8Byte>(NoMDEntries().End()); }
 };
 
 // MDIncrementalRefreshTradeSummaryLongQty65  (template 65, blockLength 11, semanticType "X")
@@ -2295,7 +2295,7 @@ struct MDIncrementalRefreshTradeSummaryLongQtyGroups
 	const uint8_t* Root;   // start of the message body (the root block)
 	static MDIncrementalRefreshTradeSummaryLongQtyGroups Of(const MDIncrementalRefreshTradeSummaryLongQty& message) { return {reinterpret_cast<const uint8_t*>(&message)}; }
 	Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoMDEntries> NoMDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoMDEntries>(Root + MDIncrementalRefreshTradeSummaryLongQty::BlockLength); }
-	Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoOrderIDEntries> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoOrderIDEntries>(NoMDEntries().End()); }
+	Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoOrderIDEntries, Sbe::GroupSize8Byte> NoOrderIDEntries() const { return Sbe::GroupReader<MDIncrementalRefreshTradeSummaryLongQty_NoOrderIDEntries, Sbe::GroupSize8Byte>(NoMDEntries().End()); }
 };
 
 // MDIncrementalRefreshVolumeLongQty66  (template 66, blockLength 11, semanticType "X")

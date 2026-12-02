@@ -13,23 +13,27 @@
 #include <cstring>
 #include <span>
 
+#include "PacketWalker.hpp"   // IsNumberingRestart
+#include "Timestamp.hpp"
+
 namespace Mdp3
 {
 
 template <typename Receiver>
 class FeedArbitrator
 {
-	uint32_t _lastDelivered = 0;   // newest packet sequence handed to the caller
-	bool _pollBFirst = false;      // alternates, so neither side is structurally favored
-
-	// A packet sequence far below the last delivered is a stream restart (weekly or channel reset), not a duplicate.
-	static constexpr uint32_t RestartBackstep = 1'000'000;
+	uint32_t _lastDelivered = 0;              // newest packet sequence handed to the caller
+	uint64_t _lastDeliveredSendingTime = 0;   // its send time: a lower number sent later is a restart, not a copy
+	bool _pollBFirst = false;                 // alternates, so neither side is structurally favored
 
 public:
 	// The two sides; the owner joins A (and B when available) directly.
 	Receiver A;
 	Receiver B;
 	bool HasB = false;   // set by the owner once B is joined
+
+	// The adapter's arrival stamp of the packet Recv just delivered, from whichever side it came (zero on a kernel socket).
+	Tools::Timestamp LastNicTimestamp;
 
 	// ---- tallies for monitoring ----
 	uint64_t APackets = 0;     // delivered from A
@@ -73,21 +77,24 @@ private:
 			if (n <= 0)
 				return -1;
 
-			// Step 1: The packet sequence lives at the very front of every datagram.
-			if (static_cast<size_t>(n) < sizeof(uint32_t))
+			// Step 1: The packet sequence and send time live at the very front of every datagram.
+			if (static_cast<size_t>(n) < sizeof(PacketHeader))
 				continue;
 			uint32_t sequenceNumber;
-			std::memcpy(&sequenceNumber, buffer.data(), sizeof(sequenceNumber));
+			uint64_t sendingTime;
+			std::memcpy(&sequenceNumber, buffer.data() + offsetof(PacketHeader, MsgSeqNum), sizeof(sequenceNumber));
+			std::memcpy(&sendingTime, buffer.data() + offsetof(PacketHeader, SendingTime), sizeof(sendingTime));
 
-			// Step 2: Fresh means newer than anything delivered — or a stream restart.
-			const bool restarted = _lastDelivered > RestartBackstep && sequenceNumber < _lastDelivered - RestartBackstep;
-			if (_lastDelivered != 0 && sequenceNumber <= _lastDelivered && !restarted)
+			// Step 2: Fresh means newer than anything delivered — or the channel numbering from 1 again.
+			if (_lastDelivered != 0 && sequenceNumber <= _lastDelivered && !IsNumberingRestart(_lastDelivered, _lastDeliveredSendingTime, sequenceNumber, sendingTime))
 			{
 				++Duplicates;
 				continue;
 			}
 			_lastDelivered = sequenceNumber;
+			_lastDeliveredSendingTime = sendingTime;
 			++delivered;
+			LastNicTimestamp = side.LastNicTimestamp;
 			return n;
 		}
 	}

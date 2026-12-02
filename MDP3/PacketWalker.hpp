@@ -20,6 +20,15 @@
 namespace Mdp3
 {
 
+// A packet numbered at or below the last one seen is either a late copy — the other feed's twin, which
+// carries the original's send time byte for byte — or the channel numbering from 1 again (CME's weekly
+// and Saturday restarts), which is sent later than anything before it. The send time tells them apart
+// whatever the numbers, so a quiet channel restarts as surely as a busy one.
+inline bool IsNumberingRestart(uint32_t lastSequenceNumber, uint64_t lastSendingTime, uint32_t sequenceNumber, uint64_t sendingTime)
+{
+	return lastSequenceNumber != 0 && sequenceNumber <= lastSequenceNumber && sendingTime > lastSendingTime;
+}
+
 // One message located inside a datagram: which template it is and where its body starts.
 struct MessageView
 {
