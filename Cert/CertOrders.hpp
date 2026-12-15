@@ -55,7 +55,7 @@ inline RestingInstrument FindRestingInstrument(const std::filesystem::path& secd
 		throw std::runtime_error("CertOrders: instrument '" + symbolOrId + "' not in " + secdefPath.string());
 
 	// Step 2: Price just above the daily low limit and convert to the wire's PRICE9 mantissa.
-	const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
+	const double tickSize = instrument->InstrumentHeader.State.TickSize;
 	const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice : (instrument->LowLimitPrice + instrument->HighLimitPrice) / 2.0;
 	RestingInstrument resting;
 	resting.SecurityId = instrument->SecurityID();

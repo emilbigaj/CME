@@ -40,7 +40,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader.State.TickSize;
 		// A resting buy just above the daily low limit. Anchoring near prior settle breaks whenever the
 		// market has moved since the file was written: CME's dynamic band hugs the LAST trade, and a buy
 		// above last-plus-delta rejects (2179). The dynamic high band can never sit below the daily low

@@ -31,7 +31,7 @@ int main(int argc, char** argv)
 	size_t futures = 0, flagged = 0;
 	for (const SecDef::SecDef& instrument : secdef.Instruments())
 	{
-		const Data::InstrumentDefinition& header = instrument.InstrumentHeader256.AsInstrumentHeader().Definition;
+		const Data::InstrumentDefinition& header = instrument.InstrumentHeader.Definition;
 		if (header.InstrumentType != Data::InstrumentType::Future)
 			continue;
 		++futures;

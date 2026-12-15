@@ -233,8 +233,8 @@ int main(int argc, char** argv)
 		std::cerr << "SecurityID " << securityId << " not in the security definitions\n";
 		return 2;
 	}
-	const Data::InstrumentHeader& header = instrument->InstrumentHeader256.AsInstrumentHeader();
-	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.Definition.DisplayFactor);
+	const Data::InstrumentHeader& header = instrument->InstrumentHeader;
+	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.State.TickSize, header.Definition.DisplayFactor);
 	Data::MarketByPrice64 book;
 	Mdp3::BookBuilder builder;
 	Mdp3::OrderBuiltBooks orderBuiltBooks;
@@ -242,7 +242,7 @@ int main(int argc, char** argv)
 	int32_t publishedAhead = INT32_MIN, publishedBehind = INT32_MIN;
 	uint64_t publishes = 0;
 	builder.Queue.OnQuantityAhead = [&](uint64_t, int32_t ahead, int32_t behind) { publishedAhead = ahead; publishedBehind = behind; ++publishes; };
-	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
+	builder.Subscribe(securityId, /*instrumentId*/ 0, header.State.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
 
 	// Step 3: Our own events, off the raw bytes, and the lifecycle commands they imply: the first is the order's creation (pre-arm just before, arm
 	// from the acknowledgment ackDelay packets later or just before the feed shows it); every later one is acknowledged the same way (a replace

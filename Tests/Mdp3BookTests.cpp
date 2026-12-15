@@ -38,7 +38,7 @@ int main(int argc, char** argv)
 			std::cerr << "SecurityID " << securityId << " not found in secdef.\n";
 			return 1;
 		}
-		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader.State.TickSize;
 		std::cout << "Instrument " << securityId << " on market-data channel " << instrument->Channel
 		          << ", tick " << tickSize << "\n";
 

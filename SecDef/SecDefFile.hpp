@@ -14,7 +14,7 @@
 // worth and how a product settles are not in the file at all: they come from the week's product
 // summary (Products.json), and a product it cannot price is stamped 0, which the server refuses to trade.
 
-#include "Instrument.hpp"   // Data::InstrumentHeader256 / FutureHeader / LeggedHeader
+#include "Instrument.hpp"   // Data::InstrumentHeader / FutureHeader / LeggedHeader
 #include "Products.hpp"     // SecDef::Products
 #include "String.hpp"       // Tools::String8
 #include "Timestamp.hpp"    // Tools::Timestamp
@@ -40,7 +40,7 @@ namespace SecDef
 // SecurityIDs so the legs can be resolved to allocated instruments later.
 struct SecDef
 {
-	Data::InstrumentHeader256 InstrumentHeader256;   // the Future or Spread variant, ready for the catalog (carries the exchange SecurityID as ExchangeInstrumentId)
+	Data::InstrumentHeader InstrumentHeader;   // the Future or Spread variant, ready for the catalog (carries the exchange SecurityID as ExchangeInstrumentId)
 	int32_t MarketSegmentID = 0;        // CME tag 1300 — which order-entry gateway to route to
 	int32_t Channel = 0;                // CME tag 1180 — the market-data channel it publishes on
 	int32_t MarketDepth = 10;           // CME tag 264 — how many book levels the venue publishes (its MBP window)
@@ -59,15 +59,15 @@ struct SecDef
 	double ReferencePrice = 0.0;        // tag 1150 — prior settlement price
 
 	// The exchange SecurityID and price scale live on the catalog header; read them straight from it so nothing is stored twice.
-	int32_t SecurityID() const { return InstrumentHeader256.AsInstrumentHeader().Definition.ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
-	double TickSize() const { return InstrumentHeader256.AsInstrumentHeader().TickSize; }                             // conventional (display) tick
-	double DisplayFactor() const { return InstrumentHeader256.AsInstrumentHeader().Definition.DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
+	int32_t SecurityID() const { return InstrumentHeader.Definition.ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
+	double TickSize() const { return InstrumentHeader.State.TickSize; }                             // conventional (display) tick
+	double DisplayFactor() const { return InstrumentHeader.Definition.DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
 
 	// The expiry this instrument is filed under: a future's last trade, a spread's nearer leg's.
 	Tools::Timestamp Maturity() const
 	{
-		if (InstrumentHeader256.Base.Definition.InstrumentType != Data::InstrumentType::Spread)
-			return InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
+		if (InstrumentHeader.Definition.InstrumentType != Data::InstrumentType::Spread)
+			return InstrumentHeader.AsFuture().Future.LastTradeTimestamp;
 		return LongMaturityDate < ShortMaturityDate ? LongMaturityDate : ShortMaturityDate;
 	}
 };
@@ -124,7 +124,7 @@ public:
 
 		// Step 6: A spread's catalog header names its legs by those positions, so link them last.
 		for (SecDef& instrument : file._instruments)
-			if (instrument.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Spread)
+			if (instrument.InstrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
 				file.LinkSpreadLegs(instrument);
 
 		return file;
@@ -134,8 +134,8 @@ public:
 	// so the order is total and one file always yields one catalog.
 	static bool IsBefore(const SecDef& left, const SecDef& right)
 	{
-		const Data::InstrumentDefinition& leftHeader = left.InstrumentHeader256.AsInstrumentHeader().Definition;
-		const Data::InstrumentDefinition& rightHeader = right.InstrumentHeader256.AsInstrumentHeader().Definition;
+		const Data::InstrumentDefinition& leftHeader = left.InstrumentHeader.Definition;
+		const Data::InstrumentDefinition& rightHeader = right.InstrumentHeader.Definition;
 		if (leftHeader.Exchange != rightHeader.Exchange)
 			return leftHeader.Exchange < rightHeader.Exchange;
 		if (leftHeader.Root != rightHeader.Root)
@@ -296,30 +296,35 @@ private:
 		return (legs[0].Side == 1 && legs[1].Side == 2) || (legs[0].Side == 2 && legs[1].Side == 1);
 	}
 
-	// Fill the shared part of an instrument header: the catalog's definition (identity, venue, value, price scale) and the run-time grid.
+	// Fill the shared part of an instrument row as every producer builds one: a zeroed row, the catalog's definition (identity, venue, value, price scale), a fresh
+	// state (its band unbounded) with the ids, then the grid; the type's own section follows in the caller.
 	static void FillCommon(Data::InstrumentHeader& header, const Parsed& p, Data::InstrumentType type, const Product* product)
 	{
-		header = Data::InstrumentHeader{};   // the header's own defaults, never the zeroed row's (a zeroed band reads as 0/0, not none), as every producer starts a row
+		// Step 1: The zeroed row and the catalog's definition, from the definition's own defaults.
+		header = Data::InstrumentHeader{};
+		header.Definition = Data::InstrumentDefinition{};
 		Data::InstrumentDefinition& definition = header.Definition;
 		definition.InstrumentType = type;
 		// CME tag 15, as the library's Currency names it; one it does not name stays USD here and is marked unknown on the record, so the server keeps it out of trading rather than value it in dollars.
 		definition.Currency = magic_enum::enum_cast<Data::Currency>(p.Currency).value_or(Data::Currency::USD);
-		definition.TickRuleType = Data::TickRuleType::None;   // no future or calendar spread carries CME's variable tick rule (tag 6350)
+		definition.TickRuleType = Data::TickRuleType::None;   // no future or calendar spread carries CME's variable tick rule (tag 6350): every row is a fixed grid
 		definition.Exchange = Tools::String8(p.Exchange);
 		definition.Root = Tools::String8(p.Root);
-		// CME tag 1151 — the product group CME counts message efficiency under (MNQ shares NQ's, MES has its own MS); the few longer than the field's four characters (single-stock futures such as STSLA) are trimmed to four.
-		definition.ProductGroupRoot = Tools::String4(p.SecurityGroup.substr(0, Tools::String4::Capacity));
+		definition.ProductGroupRoot = Tools::String8(p.SecurityGroup);   // CME tag 1151 — the product group CME counts message efficiency under (MNQ shares NQ's, MES has its own MS; single-stock futures such as STSLA)
 		definition.ExchangeInstrumentId = p.SecurityID;   // CME tag 48 — the exchange SecurityID
 		definition.PointValue = product != nullptr ? product->PointValue : 0.0;   // the summary's, 0 when it could not price the product (refused at allocation)
 		// CME tag 1147 — one contract in its unit, 1 when absent; a spread's is 1, since its fills post to its legs (as the C# catalog builds both)
 		definition.Multiplier = type == Data::InstrumentType::Spread || p.Multiplier <= 0.0 ? 1.0 : p.Multiplier;
 		definition.DisplayFactor = p.DisplayFactor;       // CME tag 9787 — Globex wire price x this = conventional price
-		header.CoreGroupId = 255;                 // assigned per server segment map at commit time
-		header.InstrumentHeaderId = -1;           // assigned when committed to the server catalog
-		header.InstrumentId = -1;                 // assigned when a client allocates it
-		// Conventional (display) tick = raw increment x display factor (E-mini S&P 500: 25 x 0.01 = 0.25 index points).
-		header.SetTickSize(p.MinPriceIncrement * p.DisplayFactor);
-		// Trading status starts Unknown and the price band unbounded (the defaults); the live feed sets both.
+
+		// Step 2: A fresh state: trading status Unknown and the price band unbounded until the live feed sets them.
+		header.State = Data::InstrumentState{};
+		header.State.InstrumentHeaderId = -1;   // assigned when committed to the server catalog
+		header.State.InstrumentId = -1;         // assigned when a client allocates it
+		header.State.CoreGroupId = 255;         // assigned per server segment map at commit time
+
+		// Step 3: Conventional (display) tick = raw increment x display factor (E-mini S&P 500: 25 x 0.01 = 0.25 index points).
+		header.State.SetTickSize(p.MinPriceIncrement * p.DisplayFactor);
 	}
 
 	// Copy the routing ids and today's price band (scaled to conventional prices) onto a record; the exchange id and price scale are set on the header itself.
@@ -343,8 +348,8 @@ private:
 		FillLoadedIds(secDef, p);
 
 		// The shared header first: the overlay accessors are guarded by the type it stamps.
-		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Future, product);
-		Data::FutureDefinition& future = secDef.InstrumentHeader256.AsFuture().Future;
+		FillCommon(secDef.InstrumentHeader, p, Data::InstrumentType::Future, product);
+		Data::FutureDefinition& future = secDef.InstrumentHeader.AsFuture().Future;
 		future.LastTradeTimestamp = p.Maturity;
 		future.FirstPositionTimestamp = Tools::Timestamp::MinValue;   // the security definitions carry no first-intention day
 		future.Contract = ParseContractPeriod(p.MaturityMonthYear);
@@ -362,8 +367,8 @@ private:
 		secDef.ShortLegSecurityID = p.Legs[0].Side == 2 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
 		secDef.FirstLegSecurityID = p.Legs[0].SecurityID;
 
-		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Spread, product);
-		secDef.InstrumentHeader256.AsLegged().LegCount = 0;   // the legs are linked once catalog positions are fixed
+		FillCommon(secDef.InstrumentHeader, p, Data::InstrumentType::Spread, product);
+		secDef.InstrumentHeader.AsLegged().LegCount = 0;   // the legs are linked once catalog positions are fixed
 		return secDef;
 	}
 
@@ -397,10 +402,10 @@ private:
 	{
 		const int32_t securityId = secDef.SecurityID();
 		const size_t index = _instruments.size();
-		if (secDef.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Future)
+		if (secDef.InstrumentHeader.Definition.InstrumentType == Data::InstrumentType::Future)
 		{
 			++_futureCount;
-			_unpricedFutureCount += secDef.InstrumentHeader256.Base.Definition.PointValue > 0 ? 0 : 1;
+			_unpricedFutureCount += secDef.InstrumentHeader.Definition.PointValue > 0 ? 0 : 1;
 		}
 		else
 			++_spreadCount;
@@ -418,15 +423,15 @@ private:
 		if (longLeg == nullptr || shortLeg == nullptr)
 			return;
 
-		spread.LongMaturityDate = longLeg->InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
-		spread.ShortMaturityDate = shortLeg->InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
+		spread.LongMaturityDate = longLeg->InstrumentHeader.AsFuture().Future.LastTradeTimestamp;
+		spread.ShortMaturityDate = shortLeg->InstrumentHeader.AsFuture().Future.LastTradeTimestamp;
 		AddInstrument(std::move(spread), "");   // spread symbols carry punctuation; look up by SecurityID
 	}
 
 	// Point a spread's catalog header at its legs' catalog positions, in CME's own leg order, the bought leg weighted +1 and the sold leg -1 (as the C# catalog builds it).
 	void LinkSpreadLegs(SecDef& spread) const
 	{
-		Data::LeggedHeader& legged = spread.InstrumentHeader256.AsLegged();
+		Data::LeggedHeader& legged = spread.InstrumentHeader.AsLegged();
 		legged.LegCount = 2;
 		legged.Leg0 = LegHeaderOf(spread.FirstLegSecurityID, spread);
 		legged.Leg1 = LegHeaderOf(spread.FirstLegSecurityID == spread.LongLegSecurityID ? spread.ShortLegSecurityID : spread.LongLegSecurityID, spread);

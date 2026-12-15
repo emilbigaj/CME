@@ -336,15 +336,15 @@ int main(int argc, char** argv)
 		std::cerr << "SecurityID " << securityId << " not in the security definitions\n";
 		return 2;
 	}
-	const Data::InstrumentHeader& header = instrument->InstrumentHeader256.AsInstrumentHeader();
-	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.Definition.DisplayFactor);
+	const Data::InstrumentHeader& header = instrument->InstrumentHeader;
+	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.State.TickSize, header.Definition.DisplayFactor);
 	const int32_t outrightDepth = OutrightDepthOf(argv[2], securityId);
 	std::cout << header.Definition.Root.ToString() << " " << securityId << ": the security definitions give the builder a window of " << instrument->MarketDepth << "; the outright feed's own is " << outrightDepth << "\n";
 	Data::MarketByPrice64 book;
 	Mdp3::BookBuilder builder;
 	Mdp3::OrderBuiltBooks orderBuiltBooks;
 	Capture::WireReplayBook(builder, orderBuiltBooks, book);
-	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
+	builder.Subscribe(securityId, /*instrumentId*/ 0, header.State.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
 	TruthBook truth;
 	truth.SecurityId = securityId;
 	truth.Depth = outrightDepth > 0 ? outrightDepth : 10;
@@ -406,7 +406,7 @@ int main(int argc, char** argv)
 		if (mismatches <= 5 || verbose)
 		{
 			std::cout << "record " << r << " (packet " << ReadAt<uint32_t>(record.Bytes.data()) << ", update " << truth.RptSeq << "): our book differs from the positional truth\n";
-			PrintBooks(ourBids, ourAsks, truthBids, truthAsks, header.TickSize);
+			PrintBooks(ourBids, ourAsks, truthBids, truthAsks, header.State.TickSize);
 		}
 	}
 
@@ -417,7 +417,7 @@ int main(int argc, char** argv)
 	          << builder.OverflowResyncs << " overflow resyncs, " << builder.CrossedResyncs << " crossed resyncs\n";
 	std::cout << compares << " event ends compared, " << mismatches << " differed inside the server's 64-tick window, " << beyondWindow << " only beyond it; our book reached " << deepestBids << " bid and " << deepestAsks << " ask levels\n";
 	std::cout << "\nfinal books:\n";
-	PrintBooks(OurSide(book.Bids, truth.Depth), OurSide(book.Asks, truth.Depth), TruthSide(truth.Bids, tickDivider), TruthSide(truth.Asks, tickDivider), header.TickSize);
+	PrintBooks(OurSide(book.Bids, truth.Depth), OurSide(book.Asks, truth.Depth), TruthSide(truth.Bids, tickDivider), TruthSide(truth.Asks, tickDivider), header.State.TickSize);
 
 	std::cout << "\nVerdict:\n";
 	Check("the builder's window is the outright feed's (" + std::to_string(instrument->MarketDepth) + " of " + std::to_string(outrightDepth) + ")", instrument->MarketDepth == outrightDepth);

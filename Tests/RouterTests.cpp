@@ -41,7 +41,7 @@ int main(int argc, char** argv)
 			return 1;
 		}
 		const int32_t marketSegmentId = instrument->MarketSegmentID;
-		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader.State.TickSize;
 		// Anchor at the daily low limit, not prior settle — CME's dynamic band hugs the last trade, so a
 		// settle-anchored buy rejects (2179) whenever the market has fallen since the file was written.
 		const double anchor = instrument->LowLimitPrice > 0.0 ? instrument->LowLimitPrice

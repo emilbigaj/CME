@@ -172,7 +172,7 @@ int main(int argc, char** argv)
 				coreGroupId = segment.CoreGroupId;
 		if (coreGroupId < 0)
 			throw std::runtime_error("SecurityID " + std::to_string(securityId) + " is on segment " + std::to_string(instrument->MarketSegmentID) + ", which this server does not run");
-		const double tickSize = instrument->InstrumentHeader256.AsInstrumentHeader().TickSize;
+		const double tickSize = instrument->InstrumentHeader.State.TickSize;
 
 		// Step 3: Start the server.
 		const Provider::ServerHeader serverHeader = Server::MakeServerHeader(serverConfig, marketSegments, secdef);
@@ -221,7 +221,7 @@ int main(int argc, char** argv)
 		std::cout << "Live book: " << book.BestBid().Quantity << " x " << book.BestBid().Ticks * tickSize << " / " << book.BestAsk().Ticks * tickSize << " x " << book.BestAsk().Quantity << std::endl;
 
 		// Step 6b: The trading status the strategy reads in its instrument header comes from the feed's security status (or the snapshot's) — never left Unknown once the book is live.
-		const Data::TradingStatus tradingStatus = client.ClientContext.GetInstrument(instrumentId).Header().TradingStatus;
+		const Data::TradingStatus tradingStatus = client.ClientContext.GetInstrument(instrumentId).Header().State.TradingStatus;
 		std::cout << "Trading status: " << magic_enum::enum_name(tradingStatus) << std::endl;
 		strategy.Check("0. the instrument has a trading status from the feed", tradingStatus != Data::TradingStatus::Unknown);
 

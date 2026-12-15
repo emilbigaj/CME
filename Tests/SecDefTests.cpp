@@ -86,7 +86,7 @@ int main(int argc, char** argv)
 			bool priced = true;
 			for (const SecDef::SecDef& instrument : file.Instruments())
 			{
-				const Data::InstrumentDefinition& definition = instrument.InstrumentHeader256.AsInstrumentHeader().Definition;
+				const Data::InstrumentDefinition& definition = instrument.InstrumentHeader.Definition;
 				if (definition.Root.ToString() == pricedRoot)
 					priced &= definition.PointValue == 50.0;
 			}
@@ -94,17 +94,19 @@ int main(int argc, char** argv)
 			pricingFailures += priced ? 0 : 1;
 		}
 
-		// Step 2b: Every future's asset class (none unknown, ES Equity, ZC Agriculture), and every band unbounded until the feed sends one.
+		// Step 2b: Every future's asset class (none unknown, ES Equity, ZC Agriculture), every band unbounded until the feed sends one, and every product group whole (five-character single-stock groups such as STSLA included).
 		std::map<Data::AssetClass, int32_t> assetClassCounts;
 		bool rootsClassed = true;
 		bool bandsUnbounded = true;
+		bool productGroupsWhole = true;
 		for (const SecDef::SecDef& instrument : file.Instruments())
 		{
-			const Data::InstrumentHeader& header = instrument.InstrumentHeader256.AsInstrumentHeader();
-			bandsUnbounded &= header.UpperTicksBound == std::numeric_limits<int32_t>::max() && header.LowerTicksBound == std::numeric_limits<int32_t>::min();
+			const Data::InstrumentHeader& header = instrument.InstrumentHeader;
+			bandsUnbounded &= header.State.UpperTicksBound == std::numeric_limits<int32_t>::max() && header.State.LowerTicksBound == std::numeric_limits<int32_t>::min();
+			productGroupsWhole &= header.Definition.ProductGroupRoot.ToString() == instrument.SecurityGroup;
 			if (header.Definition.InstrumentType != Data::InstrumentType::Future)
 				continue;
-			const Data::AssetClass assetClass = instrument.InstrumentHeader256.AsFuture().Future.AssetClass;
+			const Data::AssetClass assetClass = instrument.InstrumentHeader.AsFuture().Future.AssetClass;
 			++assetClassCounts[assetClass];
 			const std::string futureRoot = header.Definition.Root.ToString();
 			rootsClassed &= futureRoot != "ES" || assetClass == Data::AssetClass::Equity;
@@ -118,13 +120,14 @@ int main(int argc, char** argv)
 		std::cout << (noneUnknown ? "  ok:   " : "  FAIL: ") << "every future carries an asset class\n";
 		std::cout << (rootsClassed ? "  ok:   " : "  FAIL: ") << "ES futures are Equity, ZC Agriculture\n";
 		std::cout << (bandsUnbounded ? "  ok:   " : "  FAIL: ") << "every instrument starts with no price band\n";
-		const int classFailures = (noneUnknown ? 0 : 1) + (rootsClassed ? 0 : 1) + (bandsUnbounded ? 0 : 1);
+		std::cout << (productGroupsWhole ? "  ok:   " : "  FAIL: ") << "every instrument's product group is CME's tag 1151, untrimmed\n";
+		const int classFailures = (noneUnknown ? 0 : 1) + (rootsClassed ? 0 : 1) + (bandsUnbounded ? 0 : 1) + (productGroupsWhole ? 0 : 1);
 
 		// Step 3: Collect this root's futures and sort them by expiry (nearest first).
 		std::vector<const SecDef::SecDef*> futures;
 		for (const SecDef::SecDef& instrument : file.Instruments())
 		{
-			const Data::InstrumentDefinition& header = instrument.InstrumentHeader256.AsInstrumentHeader().Definition;
+			const Data::InstrumentDefinition& header = instrument.InstrumentHeader.Definition;
 			if (header.InstrumentType == Data::InstrumentType::Future && header.Root.ToString() == root)
 				futures.push_back(&instrument);
 		}
@@ -138,12 +141,12 @@ int main(int argc, char** argv)
 		for (size_t i = 0; i < futures.size() && i < 6; ++i)
 		{
 			const SecDef::SecDef& f = *futures[i];
-			const Data::FutureHeader& fh = f.InstrumentHeader256.AsFuture();
+			const Data::FutureHeader& fh = f.InstrumentHeader.AsFuture();
 			std::cout << "  SecurityID=" << f.SecurityID()
 			          << "  segment=" << f.MarketSegmentID
 			          << "  contract=" << fh.Future.Contract.ToString() << "  lastTrade=" << fh.Future.LastTradeTimestamp.ToDateString()
-			          << "  tick=" << fh.InstrumentHeader.TickSize
-			          << "  mult=" << fh.InstrumentHeader.Definition.Multiplier << "  pointValue=" << fh.InstrumentHeader.Definition.PointValue
+			          << "  tick=" << fh.State.TickSize
+			          << "  mult=" << fh.Definition.Multiplier << "  pointValue=" << fh.Definition.PointValue
 			          << "  band=[" << f.LowLimitPrice << ", " << f.HighLimitPrice << "]"
 			          << "  ref=" << f.ReferencePrice << "\n";
 		}
@@ -151,10 +154,10 @@ int main(int argc, char** argv)
 		// Step 5: Show one calendar spread on this root, with its two legs.
 		for (const SecDef::SecDef& instrument : file.Instruments())
 		{
-			const Data::InstrumentDefinition& header = instrument.InstrumentHeader256.AsInstrumentHeader().Definition;
+			const Data::InstrumentDefinition& header = instrument.InstrumentHeader.Definition;
 			if (header.InstrumentType == Data::InstrumentType::Spread && header.Root.ToString() == root)
 			{
-				const Data::LeggedHeader& legged = instrument.InstrumentHeader256.AsLegged();
+				const Data::LeggedHeader& legged = instrument.InstrumentHeader.AsLegged();
 				std::cout << "\nexample " << root << " calendar spread: SecurityID=" << instrument.SecurityID()
 				          << "  segment=" << instrument.MarketSegmentID
 				          << "  longLeg=" << instrument.LongLegSecurityID << " (" << instrument.LongMaturityDate.ToDateString() << ")"

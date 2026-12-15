@@ -151,7 +151,7 @@ int main(int argc, char** argv)
 		};
 		for (const SecDef::SecDef* instrument : instruments)
 		{
-			builder.Subscribe(instrument->SecurityID(), static_cast<int32_t>(books.size()), instrument->InstrumentHeader256.AsInstrumentHeader().TickSize, instrument->DisplayFactor(), instrument->MarketDepth);
+			builder.Subscribe(instrument->SecurityID(), static_cast<int32_t>(books.size()), instrument->InstrumentHeader.State.TickSize, instrument->DisplayFactor(), instrument->MarketDepth);
 			books.push_back(std::make_unique<Data::MarketByPrice64>());
 		}
 		std::vector<Sample> samples;

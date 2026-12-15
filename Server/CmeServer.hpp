@@ -696,10 +696,10 @@ private:
 			// Served means both halves are here: a gateway on its segment and a receiver on the channel it publishes on. Core group 0 marks the rest as catalog only, so a strategy never allocates an instrument this server cannot trade.
 			const MarketSegment* marketSegment = GetMarketSegment(secDef.MarketSegmentID);
 			const bool isServed = marketSegment != nullptr && marketSegment->GetMarketDataChannel(secDef.Channel) != nullptr;
-			Data::InstrumentHeader256 instrumentHeader = secDef.InstrumentHeader256;
-			instrumentHeader.Base.CoreGroupId = isServed && secDef.IsCurrencyKnown ? static_cast<uint8_t>(marketSegment->MarketSegmentAllocation.CoreGroupId) : uint8_t(0);
+			Data::InstrumentHeader instrumentHeader = secDef.InstrumentHeader;
+			instrumentHeader.State.CoreGroupId = isServed && secDef.IsCurrencyKnown ? static_cast<uint8_t>(marketSegment->MarketSegmentAllocation.CoreGroupId) : uint8_t(0);
 			unknownCurrencyCount += isServed && !secDef.IsCurrencyKnown ? 1 : 0;   // a currency the library cannot value: catalog only, never priced in dollars
-			if (instrumentHeader.Base.Definition.InstrumentType == Data::InstrumentType::Future)
+			if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Future)
 				instrumentHeader.AsFuture().IsFrontMonth = false;
 			_server->OnInstrumentHeader(instrumentHeader);
 		}
@@ -731,7 +731,7 @@ private:
 		const std::vector<SecDef::SecDef>& instruments = _secdefFile.Instruments();
 		for (size_t instrumentHeaderId = 0; instrumentHeaderId < instruments.size(); ++instrumentHeaderId)
 		{
-			if (instruments[instrumentHeaderId].InstrumentHeader256.Base.Definition.InstrumentType != Data::InstrumentType::Future || !frontMonths.IsFrontMonth(instruments[instrumentHeaderId].SecurityID()))
+			if (instruments[instrumentHeaderId].InstrumentHeader.Definition.InstrumentType != Data::InstrumentType::Future || !frontMonths.IsFrontMonth(instruments[instrumentHeaderId].SecurityID()))
 				continue;
 			Data::FutureHeader& futureHeader = _server->Context().GetInstrumentHeader(static_cast<int32_t>(instrumentHeaderId)).GetRef().AsFuture();
 			if (!std::atomic_ref<bool>(futureHeader.IsFrontMonth).exchange(true, std::memory_order_release))
@@ -851,7 +851,7 @@ private:
 		};
 
 		// A spread books its fills to its legs — give the router each leg's allocated instrument and price scale (the strategy allocates both legs before the spread, so they resolve here).
-		if (secdef.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Spread)
+		if (secdef.InstrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
 			ConfigureSpreadLegs(*instrumentRouter, secdef);
 
 		// Step 4: The channel it publishes on — one segment spans several, and only the channel carrying this instrument builds its book.
@@ -1010,7 +1010,7 @@ private:
 					const Data::InstrumentHeader& header = _server->Context().GetInstrument(subscription.InstrumentId).Header();
 					if (marketDataChannel.BuildsFromOrders)
 						marketDataChannel.OrderBuiltBooks.Keep(subscription.InstrumentId);
-					marketDataChannel.Books.Subscribe(header.Definition.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.Definition.DisplayFactor, subscription.MarketDepth, _secdefFile.Instruments()[static_cast<size_t>(header.InstrumentHeaderId)].SecurityGroup,
+					marketDataChannel.Books.Subscribe(header.Definition.ExchangeInstrumentId, subscription.InstrumentId, header.State.TickSize, header.Definition.DisplayFactor, subscription.MarketDepth, _secdefFile.Instruments()[static_cast<size_t>(header.State.InstrumentHeaderId)].SecurityGroup,
 					                                  marketDataChannel.BuildsFromOrders ? Mdp3::BookSource::Orders : Mdp3::BookSource::PriceLevels);
 				}
 				Mdp3::QueueTracker::Command command{};
