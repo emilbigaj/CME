@@ -6,6 +6,8 @@ add_library(Mdp3Lib STATIC
 	"Empty.cpp"
 	"BookBuilder.hpp"
 	"MDP3Config.hpp"
+	"OrderBuiltBooks.hpp"
+	"OrderTable.hpp"
 	"PacketWalker.hpp"
 	"QueueTracker.hpp"
 	"UdpReceiver.hpp"

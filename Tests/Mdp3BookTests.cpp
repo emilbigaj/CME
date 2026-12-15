@@ -103,7 +103,7 @@ int main(int argc, char** argv)
 			std::cout << "TRADE";
 			for (const Data::Level& level : trade.LevelsAsSpan(src))
 				std::cout << " " << level.Quantity << " @ " << level.Ticks * tickSize;
-			std::cout << (trade.Direction > 0 ? "  (buyer)" : trade.Direction < 0 ? "  (seller)" : "") << "\n";
+			std::cout << (trade.AggressorSide == Data::AggressorSide::Buy ? "  (buyer)" : trade.AggressorSide == Data::AggressorSide::Sell ? "  (seller)" : "") << "\n";
 		};
 
 		// Step 4: Pump the feed into the builder for the window.

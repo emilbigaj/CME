@@ -26,6 +26,22 @@
 namespace Server
 {
 
+// One market-data channel of a segment, and where its books come from.
+struct MarketDataChannelAllocation
+{
+	int32_t ChannelId = 0;           // the MDP3 channel (CME's ApplID)
+	// Its books are built from CME's individual orders, 64 ticks deep, once they agree with the venue's 10 levels; needs the channel's order-book snapshot feed, which CME sends on its own channels but not on CBOT's or COMEX's. Absent: the venue's 10 levels.
+	bool BuildsFromOrders = false;
+
+	struct glaze
+	{
+		using T = MarketDataChannelAllocation;
+		static constexpr auto value = glz::object(
+			"ChannelId", &T::ChannelId,
+			"BuildsFromOrders", &T::BuildsFromOrders);
+	};
+};
+
 // One market segment: its core group's name, the venue identities it joins, and the core group it runs in.
 struct MarketSegmentAllocation
 {
@@ -34,7 +50,7 @@ struct MarketSegmentAllocation
 	// Every market-data channel this segment's products publish on. One segment can span several — CME
 	// splits segment 68's equity futures across channels 318 and 342 — so each gets its own receiver and
 	// its own thread, and one quiet channel never holds up another.
-	std::vector<int32_t> ChannelIds;
+	std::vector<MarketDataChannelAllocation> Channels;
 	int32_t CoreGroupId = 0;                   // the shared-memory channel strategies reach it on (1..7); the hub needs it before it loads the .coregroup files
 
 	std::string ToString() const
@@ -48,7 +64,7 @@ struct MarketSegmentAllocation
 		static constexpr auto value = glz::object(
 			"Name", &T::Name,
 			"MarketSegmentId", &T::MarketSegmentId,
-			"ChannelIds", &T::ChannelIds,
+			"Channels", &T::Channels,
 			"CoreGroupId", &T::CoreGroupId);
 	};
 };
@@ -71,13 +87,13 @@ struct SegmentCores
 
 		// Step 2: A core group carries two market-data cores at most: its own, and its reserved core for a second channel.
 		const int32_t marketDataCoreIds[] = {coreGroup.MarketDataCoreId, coreGroup.ReservedCoreId};
-		if (segment.ChannelIds.size() > std::size(marketDataCoreIds))
-			throw std::invalid_argument("MarketSegments: segment " + segment.Name + " has " + std::to_string(segment.ChannelIds.size()) + " channels; a core group has market-data cores for two");
+		if (segment.Channels.size() > std::size(marketDataCoreIds))
+			throw std::invalid_argument("MarketSegments: segment " + segment.Name + " has " + std::to_string(segment.Channels.size()) + " channels; a core group has market-data cores for two");
 
 		// Step 3: Every thread needs a core.
 		SegmentCores cores;
 		cores.ExecutionCore = coreGroup.ServerCoreId;
-		cores.MarketDataCores.assign(marketDataCoreIds, marketDataCoreIds + segment.ChannelIds.size());
+		cores.MarketDataCores.assign(marketDataCoreIds, marketDataCoreIds + segment.Channels.size());
 		if (cores.ExecutionCore < 0 || std::find_if(cores.MarketDataCores.begin(), cores.MarketDataCores.end(), [](int32_t core) { return core < 0; }) != cores.MarketDataCores.end())
 			throw std::invalid_argument("MarketSegments: core group " + segment.Name + " needs a ServerCoreId and a market-data core per channel (MarketDataCoreId, then ReservedCoreId)");
 		return cores;
@@ -130,8 +146,11 @@ struct MarketSegmentAllocations
 		{
 			if (segment.Name.empty())
 				throw std::invalid_argument("MarketSegments: a segment needs a Name (its core group's name)");
-			if (segment.MarketSegmentId <= 0 || segment.ChannelIds.empty())
-				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentId and at least one ChannelId");
+			if (segment.MarketSegmentId <= 0 || segment.Channels.empty())
+				throw std::invalid_argument("MarketSegments: a segment needs MarketSegmentId and at least one channel");
+			for (const MarketDataChannelAllocation& channel : segment.Channels)
+				if (channel.ChannelId <= 0)
+					throw std::invalid_argument("MarketSegments: segment " + segment.Name + " has a channel with no ChannelId");
 			if (segment.CoreGroupId < 1 || segment.CoreGroupId > 7)
 				throw std::invalid_argument("MarketSegments: CoreGroupId must be 1..7 (0 is admin)");
 			for (const MarketSegmentAllocation& other : Segments)

@@ -234,14 +234,15 @@ int main(int argc, char** argv)
 		return 2;
 	}
 	const Data::InstrumentHeader& header = instrument->InstrumentHeader256.AsInstrumentHeader();
-	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.DisplayFactor);
+	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.Definition.DisplayFactor);
 	Data::MarketByPrice64 book;
 	Mdp3::BookBuilder builder;
-	Capture::WireReplayBook(builder, book);
+	Mdp3::OrderBuiltBooks orderBuiltBooks;
+	Capture::WireReplayBook(builder, orderBuiltBooks, book);
 	int32_t publishedAhead = INT32_MIN, publishedBehind = INT32_MIN;
 	uint64_t publishes = 0;
 	builder.Queue.OnQuantityAhead = [&](uint64_t, int32_t ahead, int32_t behind) { publishedAhead = ahead; publishedBehind = behind; ++publishes; };
-	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
+	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
 
 	// Step 3: Our own events, off the raw bytes, and the lifecycle commands they imply: the first is the order's creation (pre-arm just before, arm
 	// from the acknowledgment ackDelay packets later or just before the feed shows it); every later one is acknowledged the same way (a replace
@@ -350,7 +351,7 @@ int main(int argc, char** argv)
 			}
 			truth.OnPacket(record.Bytes);
 		}
-		else if (builder.StaleCount() > 0)
+		else if (record.Kind == 1)
 			builder.OnSnapshotPacket(std::span<const uint8_t>(record.Bytes.data(), record.Bytes.size()), Tools::Timestamp(static_cast<int64_t>(record.UtcNanos)));
 		apply(after, r);
 		if (record.Kind != 0 || dropped || inBatch != 0 || builder.StaleCount() > 0)

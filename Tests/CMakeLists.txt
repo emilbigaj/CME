@@ -107,6 +107,22 @@ target_link_libraries(QueueReplay PRIVATE Mdp3Lib SecDefLib)
 add_executable(BookReplay "BookReplayTests.cpp")
 target_link_libraries(BookReplay PRIVATE Mdp3Lib SecDefLib)
 
+# The order table's translation of CME's order states into market-by-order events, offline.
+add_executable(OrderTableTests "OrderTableTests.cpp")
+target_link_libraries(OrderTableTests PRIVATE Mdp3Lib)
+
+# The book builder's seeding of an instrument's orders from the order-book snapshot feed, on hand-built packets: the photo's packet against the table's start and the live feed, its chunks in order, live changes and removals newer than the photo.
+add_executable(OrderSeedTests "OrderSeedTests.cpp")
+target_link_libraries(OrderSeedTests PRIVATE Mdp3Lib)
+
+# The order-built books between the book builder and the server, on hand-built packets: the venue's book until the orders are seeded and agree, the server's copy kept equal to the order-built book through trades and refills, falling back and starting over on a disagreement, staying on the venue's book after three.
+add_executable(OrderBuiltBooksTests "OrderBuiltBooksTests.cpp")
+target_link_libraries(OrderBuiltBooksTests PRIVATE Mdp3Lib)
+
+# The order-built books on a recording of the real feed: the server's copy checked equal to the order-built book after every batch, the switches, disagreements and restarts counted, and what building from orders costs per packet.
+add_executable(MarketByOrderReplay "MarketByOrderReplayTests.cpp")
+target_link_libraries(MarketByOrderReplay PRIVATE Mdp3Lib)
+
 # Machine: the server's startup check of a port's hardware clock against the system clock, by hand.
 add_executable(AdapterClock "AdapterClockTests.cpp")
 target_link_libraries(AdapterClock PRIVATE ILink3Lib)

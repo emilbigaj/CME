@@ -31,14 +31,14 @@ int main(int argc, char** argv)
 	size_t futures = 0, flagged = 0;
 	for (const SecDef::SecDef& instrument : secdef.Instruments())
 	{
-		const Data::InstrumentHeader& header = instrument.InstrumentHeader256.AsInstrumentHeader();
+		const Data::InstrumentDefinition& header = instrument.InstrumentHeader256.AsInstrumentHeader().Definition;
 		if (header.InstrumentType != Data::InstrumentType::Future)
 			continue;
 		++futures;
 		if (!frontMonths.IsFrontMonth(instrument.SecurityID()))
 			continue;
 		++flagged;
-		frontMonthsByRoot[header.Root.ToString()].push_back(instrument.InstrumentHeader256.AsFuture().MaturityDate.ToDateString());
+		frontMonthsByRoot[header.Root.ToString()].push_back(instrument.Maturity().ToDateString());
 	}
 	std::cout << frontMonths.Futures.size() << " front months for CME business date " << frontMonths.ExchBusinessDate << "; " << flagged << " of the catalog's " << futures << " futures flagged\n\n";
 

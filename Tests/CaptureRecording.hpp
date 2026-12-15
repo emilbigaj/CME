@@ -1,7 +1,7 @@
 #pragma once
 
 // A recording of the feed as Tests/capture.py writes it, read whole: per datagram
-// [uint64 utc ns][uint8 kind: 0 incremental, 1 snapshot][uint16 length][datagram].
+// [uint64 utc ns][uint8 kind: 0 incremental, 1 book snapshot, 2 order-book snapshot][uint16 length][datagram].
 
 #include <cstdint>
 #include <cstring>

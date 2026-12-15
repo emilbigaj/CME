@@ -4,3 +4,4 @@ compile_commands.json
 Secrets/
 *.secret
 core*
+__pycache__/

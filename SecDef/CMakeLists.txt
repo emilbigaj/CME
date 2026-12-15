@@ -4,6 +4,7 @@ project(SecDef)
 # STATIC with Empty.cpp (not INTERFACE) so CMake generates compile commands for the headers.
 add_library(SecDefLib STATIC
 	"Empty.cpp"
+	"Products.hpp"
 	"SecDefFile.hpp"
 )
 

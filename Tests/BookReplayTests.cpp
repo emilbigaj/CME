@@ -6,7 +6,8 @@
 // is applied at the level it names — an insert shifts the rest down and drops what falls past the
 // window, a delete shifts up, the bulk deletes clear through or from a level — with the
 // instrument's update sequence policed, and a photo older than an update already seen passed over.
-// At the end of every match event with both books whole, ours must equal it level for level.
+// At the end of every match event with both books whole, ours must equal it level for level over the server's 64-tick window
+// from the best (a level 64 ticks or more away is counted apart: the server's book cannot hold it).
 // Passing means the builder's window is the venue's: the book reaches the window's full depth and
 // never differs from the positional truth. (Every implied-eligible instrument was two deep until
 // the security-definition parse took the outright feed's depth over the implied feed's.)
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -277,6 +279,16 @@ std::vector<std::pair<int32_t, int32_t>> TruthSide(const std::vector<TruthLevel>
 	return levels;
 }
 
+// The levels of one side within the server's 64-tick window of its best: what its book can show at all.
+std::vector<std::pair<int32_t, int32_t>> InWindow(const std::vector<std::pair<int32_t, int32_t>>& side)
+{
+	std::vector<std::pair<int32_t, int32_t>> levels;
+	for (const std::pair<int32_t, int32_t>& level : side)
+		if (std::abs(level.first - side.front().first) < 64)
+			levels.push_back(level);
+	return levels;
+}
+
 // Print two books side by side: ours and the truth, bids then asks.
 void PrintBooks(const std::vector<std::pair<int32_t, int32_t>>& ourBids, const std::vector<std::pair<int32_t, int32_t>>& ourAsks, const std::vector<std::pair<int32_t, int32_t>>& truthBids, const std::vector<std::pair<int32_t, int32_t>>& truthAsks, double tickSize)
 {
@@ -325,19 +337,20 @@ int main(int argc, char** argv)
 		return 2;
 	}
 	const Data::InstrumentHeader& header = instrument->InstrumentHeader256.AsInstrumentHeader();
-	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.DisplayFactor);
+	const Schema::TickDivision tickDivider = Schema::TickDivision::FromDisplayTick(header.TickSize, header.Definition.DisplayFactor);
 	const int32_t outrightDepth = OutrightDepthOf(argv[2], securityId);
-	std::cout << header.Root.ToString() << " " << securityId << ": the security definitions give the builder a window of " << instrument->MarketDepth << "; the outright feed's own is " << outrightDepth << "\n";
+	std::cout << header.Definition.Root.ToString() << " " << securityId << ": the security definitions give the builder a window of " << instrument->MarketDepth << "; the outright feed's own is " << outrightDepth << "\n";
 	Data::MarketByPrice64 book;
 	Mdp3::BookBuilder builder;
-	Capture::WireReplayBook(builder, book);
-	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
+	Mdp3::OrderBuiltBooks orderBuiltBooks;
+	Capture::WireReplayBook(builder, orderBuiltBooks, book);
+	builder.Subscribe(securityId, /*instrumentId*/ 0, header.TickSize, header.Definition.DisplayFactor, instrument->MarketDepth, instrument->SecurityGroup);
 	TruthBook truth;
 	truth.SecurityId = securityId;
 	truth.Depth = outrightDepth > 0 ? outrightDepth : 10;
 
 	// Step 3: Drive both: every incremental packet to the builder (one per batch, as a quiet feed is read) and the truth; the snapshot feed to the builder only while it has a stale book, to the truth always.
-	uint64_t incrementals = 0, snapshotsTaken = 0, compares = 0, mismatches = 0, entriesForUs = 0;
+	uint64_t incrementals = 0, snapshotsTaken = 0, compares = 0, mismatches = 0, beyondWindow = 0, entriesForUs = 0;
 	int32_t deepestBids = 0, deepestAsks = 0;
 	bool eventOpen = false;
 	for (size_t r = 0; r < records.size(); ++r)
@@ -356,7 +369,7 @@ int main(int argc, char** argv)
 			if (sawEventMessage)
 				eventOpen = !endOfEvent;
 		}
-		else
+		else if (record.Kind == 1)
 		{
 			if (builder.StaleCount() > 0)
 			{
@@ -369,6 +382,8 @@ int main(int argc, char** argv)
 				std::cout << "record " << r << ": the truth seeded from a photo at update " << truth.RptSeq << " (" << truth.Bids.size() << " bids, " << truth.Asks.size() << " asks)\n";
 			continue;
 		}
+		else
+			continue;   // the order-book snapshot feed: its photos show the top level only
 
 		// Step 4: At every event end with both books whole, ours must equal the truth level for level.
 		if (eventOpen || builder.StaleCount() > 0 || !truth.Synced)
@@ -382,6 +397,11 @@ int main(int argc, char** argv)
 		++compares;
 		if (ourBids == truthBids && ourAsks == truthAsks)
 			continue;
+		if (InWindow(ourBids) == InWindow(truthBids) && InWindow(ourAsks) == InWindow(truthAsks))
+		{
+			++beyondWindow;   // only levels 64 ticks or more from the best differ: the server's book cannot hold them
+			continue;
+		}
 		++mismatches;
 		if (mismatches <= 5 || verbose)
 		{
@@ -395,14 +415,14 @@ int main(int argc, char** argv)
 	          << truth.Seeds << " seeds, " << truth.Gaps << " gaps, " << truth.Anomalies << " anomalies\n";
 	std::cout << "builder: " << builder.SnapshotResyncs << " snapshot resyncs, " << builder.GapResyncs << " gap resyncs, " << builder.PacketGaps << " packet gaps, " << builder.BulkDeletes << " bulk deletes, "
 	          << builder.OverflowResyncs << " overflow resyncs, " << builder.CrossedResyncs << " crossed resyncs\n";
-	std::cout << compares << " event ends compared, " << mismatches << " differed; our book reached " << deepestBids << " bid and " << deepestAsks << " ask levels\n";
+	std::cout << compares << " event ends compared, " << mismatches << " differed inside the server's 64-tick window, " << beyondWindow << " only beyond it; our book reached " << deepestBids << " bid and " << deepestAsks << " ask levels\n";
 	std::cout << "\nfinal books:\n";
 	PrintBooks(OurSide(book.Bids, truth.Depth), OurSide(book.Asks, truth.Depth), TruthSide(truth.Bids, tickDivider), TruthSide(truth.Asks, tickDivider), header.TickSize);
 
 	std::cout << "\nVerdict:\n";
 	Check("the builder's window is the outright feed's (" + std::to_string(instrument->MarketDepth) + " of " + std::to_string(outrightDepth) + ")", instrument->MarketDepth == outrightDepth);
 	Check("both books were whole together (" + std::to_string(compares) + " event ends compared)", compares > 0);
-	Check("our book never differed from the positional truth (" + std::to_string(mismatches) + " differed)", mismatches == 0);
+	Check("our book never differed from the positional truth inside its 64-tick window (" + std::to_string(mismatches) + " differed)", mismatches == 0);
 	Check("our book reached the window's full depth (" + std::to_string(std::max(deepestBids, deepestAsks)) + " of " + std::to_string(truth.Depth) + ")", std::max(deepestBids, deepestAsks) == truth.Depth);
 	Check("the positional truth placed every entry (" + std::to_string(truth.Anomalies) + " anomalies)", truth.Anomalies == 0);
 	std::cout << (g_failures == 0 ? "\nALL PASSED\n" : "\n" + std::to_string(g_failures) + " FAILED\n");

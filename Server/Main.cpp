@@ -53,7 +53,11 @@ int main(int argc, char** argv)
 		Server::StageExchangeRates(config);
 		Server::MarketSegmentAllocations marketSegmentAllocations = Server::MarketSegmentAllocations::Load(config.GetMarketSegmentAllocationsFilePath());
 		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.GetILink3ConfigFilePath(), config.GetMsgwConfigFilePath());
-		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.GetSecDefFilePath());
+		const SecDef::Products products = SecDef::Products::Load(config.GetProductsFilePath());
+		if (products.IsEmpty())
+			std::cout << "CmeServer: no product summary at " << config.GetProductsFilePath().string() << " — every future is unpriced and the server will refuse to trade it; stage the week with Scripts/fetch-config.sh.\n";
+		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.GetSecDefFilePath(), products);
+		std::cout << "CmeServer: " << secdef.FutureCount() << " futures, " << secdef.SpreadCount() << " spreads; " << secdef.UnpricedFutureCount() << " futures unpriced (point value unresolved: listed, never tradeable).\n";
 		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(config.GetMDP3ConfigFilePath());
 
 		// The environment is named twice — once here, once in the credentials it points at — and trading

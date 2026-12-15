@@ -57,7 +57,7 @@ set_target_properties(ILink3Tests SchemaTests ToolsTests SocketTests DataTests E
 # need a live gateway, a feed or the machine's adapters; the certification programs are CME's
 # AutoCert+ scripts. A test program sorted into neither list fails the configure, so none is forgotten.
 add_custom_target(Production DEPENDS CmeServer AuditTrail)
-set(cmeOfflineTests HmacTests ILink3DumpParty SecDefTests RouterSpreadTests MassStatusTests AuditTrailTests TickDivisionTests LookupBench QueueTrackerTests QueueReplay BookReplay PartyRegistration FeedArbitratorTests ScheduleTests MsgwConfigTests GatewayPolicyTests GatewayHelperTests SessionStoreTests FrontMonthsTests BookStatusTests TransmitStampTests BookTradeTests)
+set(cmeOfflineTests HmacTests ILink3DumpParty SecDefTests RouterSpreadTests MassStatusTests AuditTrailTests TickDivisionTests LookupBench QueueTrackerTests QueueReplay BookReplay MarketByOrderReplay OrderTableTests OrderSeedTests OrderBuiltBooksTests PartyRegistration FeedArbitratorTests ScheduleTests MsgwConfigTests GatewayPolicyTests GatewayHelperTests SessionStoreTests FrontMonthsTests BookStatusTests TransmitStampTests BookTradeTests)
 set(cmeNewReleaseTests ILink3Logon ILink3Gateway ILink3Order ILink3Router CmeServerTests Mdp3Probe Mdp3Dump Mdp3Book Mdp3SecDef ZfProbe ZfTcp EfViProbe Mdp3Arb Mdp3Latency AdapterClock MsgwStatus PreviousSessionTests ExchangeRatesTests)
 get_directory_property(cmeTestTargets DIRECTORY Tests BUILDSYSTEM_TARGETS)
 foreach(testTarget IN LISTS cmeTestTargets)

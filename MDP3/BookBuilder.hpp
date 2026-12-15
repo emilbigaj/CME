@@ -3,8 +3,12 @@
 // Turns a channel's incremental market-data messages into the trading server's book and trade
 // ticks, for subscribed instruments. One builder per channel, driven by the segment's
 // market-data thread; everything here is single-threaded. Book updates arrive as absolute level
-// states grouped into match events that may span messages; level changes gather per instrument
-// and publish once at end-of-event, so a strategy never acts on half an event. The published
+// states grouped into match events that may span messages and packets; level changes gather per
+// instrument and publish at the end of each batch of packets, never waiting for the next packet:
+// CME finishes an instrument's 10-level change inside one packet, and what an open event still
+// owes is mostly its empty closing message (measured on ES, equity index and grains, 2026-12-06).
+// An open event's instrument is held back only while a trade's restated prices await their book
+// message, or while its book looks crossed; the close still settles it either way. The published
 // tick keys levels by price with absolute quantities, zero removing the level. Trades publish
 // as the trade summary is read, ahead of the book message that tells the same change: one trade per
 // instrument and aggressor, one level per price, and the trading server takes its lots off the book
@@ -18,12 +22,25 @@
 // (through the same update path, with removals for levels it no longer shows) and hands over its
 // update sequence. A packet-sequence gap or channel reset marks everything stale and reruns
 // recovery; bulk window-edge deletes expand against the current book into per-level removals.
+//
+// An instrument subscribed with its book source set to Orders also has its resting orders kept (the channel's OrderTable)
+// from the order-level entries CME sends beside the price levels (on the book message for the top of the book, on the
+// standalone order-book message below it), and hands each match event's market-by-order events to the owner ahead of
+// its market-by-price tick: the full-depth input the server aggregates into a deeper book. The 10-level
+// market-by-price book keeps being built and published exactly as before, so the owner always has the venue's own
+// book to check the deeper one against and to fall back to. A packet gap or channel reset forgets the orders and
+// tells the owner, since what was lost cannot be replayed from the price levels. The orders already resting when the
+// table began (at subscription, or after a gap or reset) come from CME's order-book snapshot feed: each instrument takes
+// its photo once, as of a packet the table has followed every order change since, and the owner is told when its
+// orders are whole; until then the deeper book misses the orders nobody has touched since we joined.
 
 #include "PacketWalker.hpp"
+#include "OrderTable.hpp"
 #include "QueueTracker.hpp"
 #include "Mdp3Sbe.hpp"
 #include "TickDivision.hpp"
 #include "Tick.hpp"        // Data::MarketByPrice / Trade / Level / TickHeader
+#include "GenericTick.hpp" // Data::TradingStatus and the generic tick records (status, implied matching, session change, price limit)
 #include "Timestamp.hpp"
 
 #include <algorithm>
@@ -31,12 +48,21 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace Mdp3
 {
+
+// Where an instrument's published book comes from: CME's 10-level price book alone, or its orders as well (full depth, for a deeper book).
+enum class BookSource : uint8_t
+{
+	PriceLevels = 0,
+	Orders = 1,
+};
 
 class BookBuilder
 {
@@ -59,11 +85,22 @@ class BookBuilder
 		int32_t InstrumentId = 0;
 		Schema::TickDivision TickDivider;   // exact price-mantissa -> tick conversion for this instrument
 		int32_t MarketDepth = 10;         // the venue's book window (secdef tag 264); levels shifted past it are implicitly gone
+		BookSource Source = BookSource::PriceLevels;   // Orders: its order table is kept and its orders published
 		uint32_t LastRptSeq = 0;          // the instrument's own update sequence (resync anchor)
 		bool Synced = false;              // false until a snapshot has rebuilt this book
+		uint32_t BookPhotoFromPacketSeqNum = UINT32_MAX;   // the oldest packet a usable book photo may reflect, the one its book went stale in, as every change since is gathered; unset until the next packet walked
 		Tools::String8 SecurityGroup;                                       // CME tag 1151: what a group-scoped status message names
 		Data::TradingStatus TradingStatus = Data::TradingStatus::Unknown;   // last state published; only transitions go out
 		uint32_t TradingStatusPacketSeqNum = 0;   // the channel packet the status applied is as of: a live status message's own packet, or the last one a snapshot reflects; an older one is refused
+		bool IsImpliedMatching = false;           // last implied-matching state published (the server's header starts false); only a switch goes out
+		int32_t UpperTicksBound = INT32_MAX;      // the daily price band last published, each side on its own (the server's header starts unbounded); only a side that moved goes out
+		int32_t LowerTicksBound = INT32_MIN;
+		uint32_t PriceLimitPacketSeqNum = 0;      // the channel packet the band applied is as of, refused when older, as the status is
+		Tools::Timestamp LastExchangeTimestamp;   // the latest exchange time handed to the owner: its book silently refuses a book change or trade stamped older
+		bool OrdersSeeded = false;                // kept by its orders: an order-book photo has filled in the orders resting before the table began
+		uint32_t OrderPhotoFromPacketSeqNum = UINT32_MAX;   // the oldest packet a usable photo may reflect, as every order change since is in the table; unset until the next packet walked
+		uint32_t OrderPhotoPacketSeqNum = 0;      // the photo being read: the packet it reflects, and the chunk expected next (0 = none)
+		uint32_t OrderPhotoNextChunk = 0;
 	};
 
 	// One level state gathered while an instrument awaits its snapshot: the absolute state a live
@@ -108,14 +145,37 @@ class BookBuilder
 		int32_t BidsCount = 0;
 		int32_t AsksCount = 0;
 		uint64_t TransactTime = 0;
-		bool Dirty = false;       // touched since it was last published
+		bool Dirty = false;       // on the dirty list: touched, and its event not yet closed and published
 		bool Committed = false;   // every touch since then closed with an end-of-event flag, so the gathered state is whole
+		bool AwaitingBook = false;     // a trade restated prices the event's book message has not followed yet: published now, the trade would look undone
+		bool PublishedEarly = false;   // part of the open event already went out at an earlier batch end
+		bool OrdersOpen = false;       // order events of this instrument already went to the owner as part of an update still open: the close owes it a closing call
+		bool OrdersTraded = false;     // the event traded an instrument kept by its orders: the close owes the owner a closing call, to restate the traded prices on the book it built
+		bool NewUntrimmed[2] = {false, false};   // [ask, bid]: a new level arrived since the side was last trimmed, so CME's book may have dropped its bottom
+
+		// Forget the event: its gathered levels and every flag.
+		void Clear()
+		{
+			BidsCount = 0;
+			AsksCount = 0;
+			NewUntrimmed[0] = false;
+			NewUntrimmed[1] = false;
+			Dirty = false;
+			Committed = false;
+			AwaitingBook = false;
+			PublishedEarly = false;
+			OrdersOpen = false;
+			OrdersTraded = false;
+		}
 		Data::TradingStatus TradingStatus = Data::TradingStatus::Unknown;   // the instrument's state when the event closed; publishing waits for the packet end, and a status message later in the same packet must not judge it
 	};
 
 	std::vector<Instrument> _instruments;   // in subscription order — slots stay stable
 	std::vector<Pending> _pending;          // parallel to _instruments
 	std::vector<Recovery> _recovery;        // parallel to _instruments
+	std::vector<std::unique_ptr<OrderEvents>> _orderEvents;   // parallel to _instruments; empty for a price-level-only instrument
+	std::unique_ptr<OrderTable> _orderTable;   // the channel's resting orders (CME numbers them channel-wide), made with the first instrument kept by its orders
+	int32_t _orderSubscriptions = 0;        // how many instruments keep their orders: the order entries are read only when some do (or the queue tracker wants them)
 	// The subscription gate every packet entry passes through: a fixed-width id array compared in one
 	// pass (two 512-bit compares at this width), so a miss — 99.7% of entries on a busy channel — costs
 	// about a nanosecond and never mispredicts. Empty lanes hold an id no instrument can have.
@@ -136,6 +196,8 @@ class BookBuilder
 	uint32_t _lastPacketSeqNum = 0;
 	uint64_t _lastPacketSendingTime = 0;   // its send time: a lower number sent later is the channel restarting, not a late copy
 	int32_t _staleCount = 0;
+	int32_t _unseededCount = 0;              // instruments kept by their orders still awaiting their order-book photo
+	bool _photoAnchorPending = false;        // a book went stale, or orders were forgotten or first kept: the packet being walked anchors their photos
 
 public:
 	// Every gate lane starts holding an id the exchange never issues, so an unsubscribed entry can only ever miss.
@@ -148,8 +210,18 @@ public:
 	// Each finished book update and each trade (the whole message as bytes); the owner wires these to the server for broadcast.
 	std::function<void(Data::MarketByPrice&, std::span<uint8_t>)> OnMarketByPrice;
 	std::function<void(const Data::Trade&, std::span<const uint8_t>)> OnTrade;
-	// Each trading-status transition of a subscribed instrument; the owner wires it to the server's OnTradingStatusUpdate.
-	std::function<void(const Data::TradingStatusUpdate&)> OnTradingStatus;
+	// Each exchange status of a subscribed instrument as a generic tick: a trading-status transition, implied matching switched, a new
+	// session, a price limit that moved. The owner wires it to the server's OnGenericTick.
+	std::function<void(const Data::Tick&)> OnGenericTick;
+	// Each match event's order events for an instrument kept by its orders, per side, ahead of the event's market-by-price tick
+	// (handed over in place, for the owner to apply straight to its book); `isPartial` marks a piece of an event too large to
+	// gather whole or still open at a batch end, and a later call closes it: an event that went out in part, or traded, always ends
+	// with a closing call, even one carrying no events.
+	std::function<void(int32_t instrumentId, bool isPartial, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, std::span<const Data::Order> bids, std::span<const Data::Order> asks)> OnOrders;
+	// An instrument's orders were forgotten (a packet gap or channel reset): whatever the owner built from them is void until a snapshot seeds it again.
+	std::function<void(int32_t instrumentId)> OnMarketByOrderReset;
+	// An instrument's orders are whole: its order-book photo was taken, and the owner's book built from its orders holds every resting order from here.
+	std::function<void(int32_t instrumentId)> OnMarketByOrderSeeded;
 
 	// Queue positions of our own working orders, fed from the same walk and settled after each book flush.
 	QueueTracker Queue;
@@ -168,9 +240,17 @@ public:
 	uint64_t StatusTransitions = 0; // trading-status transitions actually published
 	uint64_t OverflowResyncs = 0;   // books resynced because one event carried more levels than Pending holds
 	uint64_t CrossedResyncs = 0;    // books resynced because bid and ask crossed — a phantom at the touch, whatever put it there
+	uint64_t UnrepresentablePrices = 0;   // levels, orders and trades left out because their price is too far from zero for a 32-bit tick count
+	uint64_t OrderResets = 0;       // order tables forgotten after a gap or channel reset
+	uint64_t OrderRestarts = 0;     // the channel's orders started over at the owner's request (a book built from them disagreed with the venue's)
+	uint64_t OrderTableOverflows = 0;   // the order table's overflow map filled (the channel's orders start over)
+	uint64_t OrderSnapshotSeeds = 0;    // instruments whose orders an order-book photo made whole
+	uint64_t OrderSnapshotRefusals = 0; // order-book photos refused: older than the table, ahead of the live feed, or a chunk out of order
+	uint64_t EarlyPublishes = 0;    // books published at a batch end while their event was still open
+	uint64_t EarlyFollowUps = 0;    // of those, events whose close still changed price levels: the early book was not the final one
 
 	// Register an instrument (cold, between packets); slots stay stable so a new subscription never disturbs existing pending events.
-	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor, int32_t marketDepth = 10, const std::string& securityGroup = "")
+	void Subscribe(int32_t securityId, int32_t instrumentId, double tickSize, double displayFactor, int32_t marketDepth = 10, const std::string& securityGroup = "", BookSource source = BookSource::PriceLevels, int32_t orderSlots = 1 << 18, int32_t orderOverflowCapacity = 1 << 16)
 	{
 		if (_instruments.size() == static_cast<size_t>(MaxSubscriptions))
 			throw std::runtime_error("BookBuilder: channel already holds " + std::to_string(MaxSubscriptions) + " subscriptions (raise MaxSubscriptions)");
@@ -180,8 +260,19 @@ public:
 		instrument.TickDivider = Schema::TickDivision::FromDisplayTick(tickSize, displayFactor);
 		instrument.MarketDepth = marketDepth;
 		instrument.SecurityGroup = Tools::String8(securityGroup);
+		instrument.Source = source;
 		_instruments.push_back(instrument);
+		_orderEvents.push_back(source == BookSource::Orders ? std::make_unique<OrderEvents>() : nullptr);
+		if (source == BookSource::Orders && _orderTable == nullptr)
+			_orderTable = std::make_unique<OrderTable>(orderSlots, orderOverflowCapacity);   // the first kept instrument sizes the channel's table
+		_orderSubscriptions += source == BookSource::Orders ? 1 : 0;
+		if (source == BookSource::Orders)
+		{
+			++_unseededCount;   // its resting orders unknown until its order-book photo
+			_orderTable->SetTombstoning(true);
+		}
 		++_staleCount;   // stale until its first snapshot
+		_photoAnchorPending = true;
 		_pending.push_back(Pending{});
 		_recovery.push_back(Recovery{});
 		const int32_t slot = static_cast<int32_t>(_instruments.size()) - 1;
@@ -231,6 +322,7 @@ public:
 				Pending& pending = _pending[static_cast<size_t>(slot)];
 				if (pending.Committed)
 					continue;   // closed by an earlier event; a status since then is not this event's
+				EarlyFollowUps += pending.PublishedEarly && pending.BidsCount + pending.AsksCount > 0 ? 1 : 0;   // levels between the early publish and this close
 				pending.Committed = true;
 				pending.TradingStatus = _instruments[static_cast<size_t>(slot)].TradingStatus;
 			}
@@ -247,8 +339,8 @@ public:
 					Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries> entries = groups.NoMDEntries();
 					for (uint16_t i = 0; i < entries.Count(); ++i)
 						GatherLevel(entries[i], book.TransactTime);
-					if (Queue.HasOrders())
-						FeedOrderEntries(groups, entries, book.TransactTime);
+					if (Queue.HasOrders() || _orderSubscriptions > 0)
+						FeedOrderEntries(groups, entries, book.TransactTime, sendingTimestamp, nicTimestamp);
 					if (book.MatchEventIndicator.EndOfEvent())
 						endEvent();
 					break;
@@ -256,8 +348,8 @@ public:
 				case MDIncrementalRefreshOrderBook::TemplateId:
 				{
 					const MDIncrementalRefreshOrderBook& orderBook = *message.As<MDIncrementalRefreshOrderBook>();
-					if (Queue.HasOrders())
-						FeedStandaloneOrderEntries(orderBook);
+					if (Queue.HasOrders() || _orderSubscriptions > 0)
+						FeedStandaloneOrderEntries(orderBook, sendingTimestamp, nicTimestamp);
 					if (orderBook.MatchEventIndicator.EndOfEvent())
 						endEvent();
 					break;
@@ -280,7 +372,8 @@ public:
 				{
 					const SecurityStatus& status = *message.As<SecurityStatus>();
 					++StatusChanges;
-					const Data::TradingStatus tradingStatus = ToTradingStatus(status.SecurityTradingStatus);
+					// CME's no-cancel window before an open arrives as an event on a pre-open status; it is a state of its own.
+					const Data::TradingStatus tradingStatus = status.SecurityTradingEvent == SecurityTradingEvent::NoCancel ? Data::TradingStatus::AuctionNoCancel : ToTradingStatus(status.SecurityTradingStatus);
 					const Tools::Timestamp exchangeTimestamp(static_cast<int64_t>(status.TransactTime));
 
 					// A named instrument governs only itself; a null id governs every subscribed instrument of its group on this channel — which is how the daily pre-open, open and close transitions arrive.
@@ -288,13 +381,13 @@ public:
 					{
 						const int32_t slot = Get(status.SecurityID);
 						if (slot >= 0)
-							PublishTradingStatus(slot, tradingStatus, exchangeTimestamp, _lastPacketSeqNum);
+							ApplyStatus(slot, tradingStatus, status.SecurityTradingEvent, exchangeTimestamp, sendingTimestamp, nicTimestamp);
 						break;
 					}
 					const Tools::String8 securityGroup(status.SecurityGroup.ToString());
 					for (int32_t slot = 0; slot < static_cast<int32_t>(_instruments.size()); ++slot)
 						if (_instruments[static_cast<size_t>(slot)].SecurityGroup == securityGroup)
-							PublishTradingStatus(slot, tradingStatus, exchangeTimestamp, _lastPacketSeqNum);
+							ApplyStatus(slot, tradingStatus, status.SecurityTradingEvent, exchangeTimestamp, sendingTimestamp, nicTimestamp);
 					break;
 				}
 				case MDIncrementalRefreshVolume::TemplateId:
@@ -319,7 +412,12 @@ public:
 				{
 					const MDIncrementalRefreshLimitsBanding& banding = *message.As<MDIncrementalRefreshLimitsBanding>();
 					for (const MDIncrementalRefreshLimitsBanding_NoMDEntries& entry : MDIncrementalRefreshLimitsBandingGroups::Of(banding).NoMDEntries())
+					{
 						AccountRptSeq(entry.SecurityID, entry.RptSeq);
+						const int32_t slot = Get(entry.SecurityID);
+						if (slot >= 0)   // the message names no trading date
+							PublishPriceLimits(slot, entry.HighLimitPrice, entry.LowLimitPrice, Tools::Timestamp(0), Tools::Timestamp(static_cast<int64_t>(banding.TransactTime)), sendingTimestamp, nicTimestamp, _lastPacketSeqNum);
+					}
 					if (banding.MatchEventIndicator.EndOfEvent())
 						endEvent();
 					break;
@@ -338,7 +436,11 @@ public:
 			}
 		}
 
-		// Step 3: Nothing is published here. The owner drains every packet the adapter has queued and then
+		// Step 3: Books gone stale and orders forgotten or first kept during or before this packet are followed from it on, so a photo of this packet or a later one misses nothing.
+		if (_photoAnchorPending)
+			AnchorPhotos(sequenceNumber);
+
+		// Step 4: Nothing is published here. The owner drains every packet the adapter has queued and then
 		// calls EndBatch once, so a burst of packets yields one tick per instrument: every state but the
 		// last is already history by the time it could be read.
 		_batchSendingTimestamp = sendingTimestamp;
@@ -346,9 +448,9 @@ public:
 		++_batchPackets;
 	}
 
-	// Close a batch of packets: publish every committed book once, stamped with the last packet's times,
-	// then settle the queue tracker against the books as they now stand. An instrument still inside an
-	// event that straddles into the next packet is carried, not published — a torn book is worse than a late one.
+	// Close a batch of packets: publish every touched book once, stamped with the last packet's times, then settle the
+	// queue tracker against the books whose events closed. An instrument still inside an event that straddles into the
+	// next packet publishes what it has now but stays carried, so the queue tracker settles it only at the close.
 	void EndBatch()
 	{
 		if (_batchPackets == 0)
@@ -357,7 +459,7 @@ public:
 		Flush(_batchSendingTimestamp, _batchNicTimestamp);
 		if (!Queue.HasOrders())
 			return;
-		int32_t withheld[MaxSubscriptions];   // the instruments Flush carried: their books are not settled yet
+		int32_t withheld[MaxSubscriptions];   // the instruments Flush carried: their events are still open
 		int32_t withheldCount = 0;
 		for (const int32_t slot : _dirty)
 			withheld[withheldCount++] = _instruments[static_cast<size_t>(slot)].SecurityID;
@@ -367,24 +469,49 @@ public:
 	// How many subscribed instruments still await a snapshot rebuild.
 	int32_t StaleCount() const { return _staleCount; }
 
-	// Consume one snapshot-feed datagram: rebuild any still-stale instrument whose full refresh appears (cheap when nothing is stale).
+	// How many instruments kept by their orders still await their order-book photo: the owner reads the order-book snapshot feed while any do.
+	int32_t UnseededCount() const { return _unseededCount; }
+
+	// How many long-lived orders (and tombstones) the order table's overflow map holds now: its fill against the capacity subscribed.
+	int32_t OrderOverflowCount() const { return _orderTable == nullptr ? 0 : _orderTable->OverflowCount(); }
+
+	// Start the channel's orders over at the owner's request, between batches: every kept instrument is told its orders are void and awaits its order-book photo again.
+	void RestartOrders()
+	{
+		++OrderRestarts;
+		ForgetOrders();
+	}
+
+	// Consume one datagram of the book snapshot feed: rebuild any still-stale instrument whose full refresh appears (cheap when none is stale).
 	void OnSnapshotPacket(std::span<const uint8_t> datagram, Tools::Timestamp nicTimestamp)
 	{
-		if (_staleCount == 0)
-			return;
+		if (_staleCount > 0)
+			TakePhotos<SnapshotFullRefresh>(datagram, nicTimestamp, &BookBuilder::RebuildFromSnapshot);
+	}
+
+	// Consume one datagram of the order-book snapshot feed: seed any instrument still awaiting its orders whose order-book photo appears (cheap when none awaits).
+	// That feed's full refreshes show the top level only (every one of 124 thousand sides on 318, 2026-12-07 05:00 CT), so they never rebuild a book.
+	void OnOrderBookSnapshotPacket(std::span<const uint8_t> datagram, Tools::Timestamp nicTimestamp)
+	{
+		if (_unseededCount > 0)
+			TakePhotos<SnapshotFullRefreshOrderBook>(datagram, nicTimestamp, &BookBuilder::SeedFromOrderSnapshot);
+	}
+
+private:
+	// Hand every photo of one kind in a snapshot datagram to its handler, which takes only the instruments still awaiting it.
+	template <typename Photo>
+	void TakePhotos(std::span<const uint8_t> datagram, Tools::Timestamp nicTimestamp, void (BookBuilder::*take)(const Photo&, Tools::Timestamp, Tools::Timestamp))
+	{
 		PacketWalker walker(datagram);
 		if (!walker.Valid())
 			return;
 		const Tools::Timestamp sendingTimestamp(static_cast<int64_t>(walker.Header().SendingTime));
 		MessageView message;
 		while (walker.TryNext(message))
-		{
-			if (message.TemplateId == SnapshotFullRefresh::TemplateId)
-				RebuildFromSnapshot(*message.As<SnapshotFullRefresh>(), sendingTimestamp, nicTimestamp);
-		}
+			if (message.TemplateId == Photo::TemplateId)
+				(this->*take)(*message.As<Photo>(), sendingTimestamp, nicTimestamp);
 	}
 
-private:
 	// The subscription slot for an exchange id, or -1 if not subscribed: every lane is compared and the hit selected, no branch and no chase.
 	int32_t Get(int32_t securityId) const
 	{
@@ -392,6 +519,18 @@ private:
 		for (int32_t lane = 0; lane < MaxSubscriptions; ++lane)
 			slot = (_securityIds[lane] == securityId) ? _slots[lane] : slot;
 		return slot;
+	}
+
+	// A price's tick count, or none when it lies too far from zero for a 32-bit count (a resting order no book can hold: Micro EUR/USD's ask at 30,000,000
+	// on 2025-03-09). Every such level, order and trade is left out and counted, as the backtest's converter leaves it out (agreed with the Databento session).
+	std::optional<int32_t> TicksOf(const Instrument& instrument, int64_t priceMantissa)
+	{
+		const int64_t ticks = instrument.TickDivider.ToTicks(priceMantissa);
+		if (ticks == static_cast<int32_t>(ticks))
+			return static_cast<int32_t>(ticks);
+		if (++UnrepresentablePrices == 1)
+			std::cout << "BookBuilder: SecurityID " << instrument.SecurityID << " named a price too far from zero for a 32-bit tick count (mantissa " << priceMantissa << "); such levels, orders and trades are left out.\n";
+		return std::nullopt;
 	}
 
 	// Gather one book-level change into its instrument's pending event state.
@@ -413,8 +552,14 @@ private:
 			return;
 		}
 
-		const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 		const bool isBulkDelete = entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom;
+		const std::optional<int32_t> priceTicks = isBulkDelete ? std::optional<int32_t>(static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa))) : TicksOf(instrument, entry.MDEntryPx.Mantissa);
+		if (!priceTicks.has_value())
+		{
+			BumpRptSeq(instrument, recovery, entry.RptSeq);
+			return;   // a level no book can hold is left out; its update number is still consumed
+		}
+		const int32_t ticks = *priceTicks;
 
 		// Step 2: While the book awaits its snapshot, gather instead of dropping: the snapshot is a photo
 		// at one stream position, and the changes arriving now are exactly what the photo will not hold.
@@ -460,6 +605,8 @@ private:
 		if (entry.MDUpdateAction == MDUpdateAction::DeleteThru || entry.MDUpdateAction == MDUpdateAction::DeleteFrom)
 		{
 			++BulkDeletes;
+			if (!TrimBeforeRemoval(instrument, pending, isBid))
+				return;
 			const bool towardTop = entry.MDUpdateAction == MDUpdateAction::DeleteThru;
 			auto inRange = [&](int32_t levelTicks)
 			{
@@ -483,18 +630,38 @@ private:
 					}
 			}
 			MarkDirty(slot, pending, transactTime);
+			pending.AwaitingBook = false;
 			return;
 		}
 
 		// Step 5: The level's new absolute state (zero when deleted) folded into the pending side; an
 		// event too large to gather is not applied piecemeal — the snapshot rebuilds the whole book.
 		const int32_t quantity = entry.MDUpdateAction == MDUpdateAction::Delete ? 0 : entry.MDEntrySize;
+		if (entry.MDUpdateAction == MDUpdateAction::Delete && !TrimBeforeRemoval(instrument, pending, isBid))
+			return;
 		if (!FoldPending(pending, isBid, ticks, quantity))
 		{
 			MarkStale(instrument, OverflowResyncs, "the event overflowed the pending side");
 			return;
 		}
 		MarkDirty(slot, pending, transactTime);
+		pending.AwaitingBook = false;   // the venue's own state for this instrument has arrived; any restatement left is the event's final word
+		pending.NewUntrimmed[isBid ? 1 : 0] |= entry.MDUpdateAction == MDUpdateAction::New;
+	}
+
+	// CME's book is positional: a new level in a full side pushed its bottom off the moment it arrived, and CME never mentions that level again. Before a
+	// removal could make room for it, the side is trimmed to the venue's depth as it stands (the best prices after several new levels are the same however
+	// often it is trimmed between them); the event's end trims the rest (NQH7 2026-12-08, a 1-lot at 107505). False when the trim sent the book to its snapshot.
+	bool TrimBeforeRemoval(Instrument& instrument, Pending& pending, bool isBid)
+	{
+		bool& newUntrimmed = pending.NewUntrimmed[isBid ? 1 : 0];
+		if (!newUntrimmed)
+			return true;
+		newUntrimmed = false;
+		int32_t bestTicks = 0;
+		bool hasBest = false;
+		TrimBeyondDepth(instrument, pending, isBid, bestTicks, hasBest);
+		return instrument.Synced;
 	}
 
 	// Fold one absolute level state into the pending side (the latest state per price wins). False when
@@ -525,6 +692,8 @@ private:
 		if (!instrument.Synced)
 			return;
 		instrument.Synced = false;
+		instrument.BookPhotoFromPacketSeqNum = UINT32_MAX;
+		_photoAnchorPending = true;
 		++_staleCount;
 		++reasonCounter;
 		Queue.OnStale(instrument.SecurityID);
@@ -596,6 +765,7 @@ private:
 	void MarkDirty(int32_t slot, Pending& pending, uint64_t transactTime)
 	{
 		pending.TransactTime = transactTime;
+		pending.PublishedEarly = pending.PublishedEarly && !pending.Committed;   // a touch after a close starts a new event: what went out early was the last one's
 		pending.Committed = false;   // a new touch reopens the instrument until its event closes
 		if (!pending.Dirty)
 		{
@@ -619,32 +789,63 @@ private:
 
 	void StaleAll()
 	{
+		ForgetOrders();
 		for (Instrument& instrument : _instruments)
 		{
-			if (instrument.Synced)
-			{
-				instrument.Synced = false;
-				++_staleCount;
-			}
+			_staleCount += instrument.Synced ? 1 : 0;
+			instrument.Synced = false;
+			instrument.BookPhotoFromPacketSeqNum = UINT32_MAX;   // a book already awaiting its photo lost changes too: only a photo from here on holds them
 		}
+		_photoAnchorPending = true;
 		Queue.OnStaleAll();
 	}
 
-	// The exchange's session states folded to the five a strategy acts on. NoChange(103) is not a state: it marks a message carrying only an event, so the caller keeps what it had.
+	// The exchange's session state as the library's full list names it (the C# report's P79 table). Unknown is never published: NoChange (103) marks a message
+	// carrying only an event, and CME's workup states (201, 202) have no state of ours, so the instrument keeps what it had.
 	static Data::TradingStatus ToTradingStatus(Mdp3::SecurityTradingStatus securityTradingStatus)
 	{
 		switch (securityTradingStatus)
 		{
 			case Mdp3::SecurityTradingStatus::ReadyToTrade:            return Data::TradingStatus::Open;
-			case Mdp3::SecurityTradingStatus::Close:
-			case Mdp3::SecurityTradingStatus::NotAvailableForTrading:
-			case Mdp3::SecurityTradingStatus::PostClose:               return Data::TradingStatus::Closed;
-			case Mdp3::SecurityTradingStatus::PreOpen:
-			case Mdp3::SecurityTradingStatus::NewPriceIndication:
-			case Mdp3::SecurityTradingStatus::PreCross:
-			case Mdp3::SecurityTradingStatus::Cross:                   return Data::TradingStatus::Auction;
+			case Mdp3::SecurityTradingStatus::Close:                   return Data::TradingStatus::Closed;
+			case Mdp3::SecurityTradingStatus::NotAvailableForTrading:  return Data::TradingStatus::NotAvailableForTrading;
+			case Mdp3::SecurityTradingStatus::PostClose:               return Data::TradingStatus::PostClose;
+			case Mdp3::SecurityTradingStatus::PreOpen:                 return Data::TradingStatus::PreOpen;
+			case Mdp3::SecurityTradingStatus::NewPriceIndication:      return Data::TradingStatus::NewPriceIndication;
+			case Mdp3::SecurityTradingStatus::PreCross:                return Data::TradingStatus::PreCross;
+			case Mdp3::SecurityTradingStatus::Cross:                   return Data::TradingStatus::Cross;
 			case Mdp3::SecurityTradingStatus::TradingHalt:             return Data::TradingStatus::Halted;
 			default:                                                   return Data::TradingStatus::Unknown;
+		}
+	}
+
+	// Hand one generic tick record to the owner, through the tick view every record shares.
+	template <typename GenericTickRecord>
+	void PublishGenericTick(const GenericTickRecord& genericTickRecord)
+	{
+		static_assert(sizeof(GenericTickRecord) == sizeof(Data::Tick));
+		if (OnGenericTick)
+			OnGenericTick(*reinterpret_cast<const Data::Tick*>(&genericTickRecord));
+	}
+
+	// One instrument's status message: its state, then the event it carried. A new session restarts the statistics; implied matching goes out only when it switches.
+	void ApplyStatus(int32_t slot, Data::TradingStatus tradingStatus, SecurityTradingEvent securityTradingEvent, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
+	{
+		// Step 1: The state, as of this packet.
+		PublishTradingStatus(slot, tradingStatus, exchangeTimestamp, sendingTimestamp, nicTimestamp, _lastPacketSeqNum);
+
+		// Step 2: The event.
+		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+		if (securityTradingEvent == SecurityTradingEvent::ResetStatistics)
+		{
+			PublishGenericTick(Data::TradingSessionChangeUpdate{.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::TradingSessionChange, instrument.InstrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp)});
+			return;
+		}
+		const bool isImpliedMatching = securityTradingEvent == SecurityTradingEvent::ImpliedMatchingON;
+		if ((isImpliedMatching || securityTradingEvent == SecurityTradingEvent::ImpliedMatchingOFF) && isImpliedMatching != instrument.IsImpliedMatching)
+		{
+			instrument.IsImpliedMatching = isImpliedMatching;
+			PublishGenericTick(Data::ImpliedMatchingStatusUpdate{.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::ImpliedMatchingStatus, instrument.InstrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp), .IsImpliedMatching = isImpliedMatching});
 		}
 	}
 
@@ -653,7 +854,7 @@ private:
 	// after the open and would otherwise put the instrument back into an auction nothing will ever end. Packets, not times: a snapshot's own time is the
 	// instrument's last book event, which for a quiet contract can predate a status change the photo already shows. Equal packets are accepted, since one
 	// packet can carry two transitions and its own order is the truth, and a snapshot that reflects the status's packet already contains it.
-	void PublishTradingStatus(int32_t slot, Data::TradingStatus tradingStatus, Tools::Timestamp exchangeTimestamp, uint32_t asOfPacketSeqNum)
+	void PublishTradingStatus(int32_t slot, Data::TradingStatus tradingStatus, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, uint32_t asOfPacketSeqNum)
 	{
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		if (tradingStatus == Data::TradingStatus::Unknown || asOfPacketSeqNum < instrument.TradingStatusPacketSeqNum)
@@ -663,8 +864,31 @@ private:
 			return;
 		instrument.TradingStatus = tradingStatus;
 		++StatusTransitions;
-		if (OnTradingStatus)
-			OnTradingStatus(Data::TradingStatusUpdate(instrument.InstrumentId, exchangeTimestamp, tradingStatus));
+		PublishGenericTick(Data::TradingStatusUpdate{.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::TradingStatus, instrument.InstrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp), .TradingStatus = tradingStatus});
+	}
+
+	// Publish one slot's daily price band, each side that moved as its own record (Buy the upper limit, Sell the lower), a side CME sends empty, or at a price no
+	// 32-bit tick count holds, as no bound. A band as of an older channel packet than the one applied is refused, as the status is: the snapshot feed cycles behind.
+	void PublishPriceLimits(int32_t slot, Mdp3::PRICENULL9 highLimitPrice, Mdp3::PRICENULL9 lowLimitPrice, Tools::Timestamp tradingDate, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, uint32_t asOfPacketSeqNum)
+	{
+		// Step 1: Only the newest band.
+		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+		if (asOfPacketSeqNum < instrument.PriceLimitPacketSeqNum)
+			return;
+		instrument.PriceLimitPacketSeqNum = asOfPacketSeqNum;
+
+		// Step 2: Each side that moved, in grid ticks.
+		const auto publishSide = [&](Mdp3::PRICENULL9 limitPrice, int32_t noBoundTicks, Data::Side side, int32_t& publishedTicks)
+		{
+			const int32_t ticks = limitPrice.Mantissa == INT64_MAX ? noBoundTicks : TicksOf(instrument, limitPrice.Mantissa).value_or(noBoundTicks);
+			if (ticks == publishedTicks)
+				return;
+			publishedTicks = ticks;
+			Data::PriceLimitUpdate priceLimitUpdate{.StatisticHeader = Data::StatisticHeader{.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::PriceLimit, instrument.InstrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp), .TradingDate = tradingDate}, .Ticks = ticks, .Side = side};
+			PublishGenericTick(priceLimitUpdate);
+		};
+		publishSide(highLimitPrice, INT32_MAX, Data::Side::Buy, instrument.UpperTicksBound);
+		publishSide(lowLimitPrice, INT32_MIN, Data::Side::Sell, instrument.LowerTicksBound);
 	}
 
 	// Rebuild one stale instrument's book from its full refresh (snapshot levels plus removals for what it no longer shows), then sync at its update sequence.
@@ -680,7 +904,14 @@ private:
 
 		// Step 1b: The photo also states the instrument's session state — the right answer for a late joiner, and free, since the message is already in hand.
 		// It is as of the last incremental packet the photo reflects: a pre-open photo sent after the open reflects an earlier packet than the open's, and PublishTradingStatus refuses it.
-		PublishTradingStatus(slot, ToTradingStatus(snapshot.MDSecurityTradingStatus), Tools::Timestamp(static_cast<int64_t>(snapshot.TransactTime)), snapshot.LastMsgSeqNumProcessed);
+		// The photo cannot show the no-cancel window (an event on a pre-open status, not a state), so a pre-open photo leaves that window standing.
+		// Its price band likewise, with the trading date it names (days since 1970, at UTC midnight).
+		const Tools::Timestamp snapshotTimestamp(static_cast<int64_t>(snapshot.TransactTime));
+		const Data::TradingStatus snapshotStatus = ToTradingStatus(snapshot.MDSecurityTradingStatus);
+		const bool keepsNoCancel = snapshotStatus == Data::TradingStatus::PreOpen && instrument.TradingStatus == Data::TradingStatus::AuctionNoCancel;
+		PublishTradingStatus(slot, keepsNoCancel ? Data::TradingStatus::AuctionNoCancel : snapshotStatus, snapshotTimestamp, sendingTimestamp, nicTimestamp, snapshot.LastMsgSeqNumProcessed);
+		const Tools::Timestamp tradingDate(snapshot.TradeDate == UINT16_MAX ? int64_t{0} : int64_t{snapshot.TradeDate} * 86'400'000'000'000);
+		PublishPriceLimits(slot, snapshot.HighLimitPrice, snapshot.LowLimitPrice, tradingDate, snapshotTimestamp, sendingTimestamp, nicTimestamp, snapshot.LastMsgSeqNumProcessed);
 
 		// Step 2: Gather the snapshot's book levels (the order path's tick scale) per side.
 		Data::Level bidLevels[MaxTickLevels];
@@ -694,15 +925,18 @@ private:
 				continue;
 			Data::Level* side = isBid ? bidLevels : askLevels;
 			int32_t& count = isBid ? bidsCount : asksCount;
-			if (count < MaxTickLevels / 2)
-				side[count++] = Data::Level{static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa)), entry.MDEntrySize};
+			const std::optional<int32_t> ticks = TicksOf(instrument, entry.MDEntryPx.Mantissa);
+			if (ticks.has_value() && count < MaxTickLevels / 2)
+				side[count++] = Data::Level{*ticks, entry.MDEntrySize};
 		}
 
 		// Step 3: The photo was taken at stream position RptSeq; replay the gathered live changes the
 		// photo cannot contain. A photo older than the gathered range has a hole between the two —
 		// refuse it and take a later cycle's. States are absolute, so replay is overwrite-by-price.
+		// The range starts at the packet the book went stale in (a gap, an overflowed event, the first
+		// packet walked), or later at a jumped update number: a photo from before either is refused.
 		Recovery& recovery = _recovery[static_cast<size_t>(slot)];
-		if (recovery.CoversFromRptSeq > snapshot.RptSeq + 1)
+		if (snapshot.LastMsgSeqNumProcessed < instrument.BookPhotoFromPacketSeqNum || recovery.CoversFromRptSeq > snapshot.RptSeq + 1)
 			return;
 		for (const bool isBid : {true, false})
 		{
@@ -749,8 +983,9 @@ private:
 			}
 		}
 
-		// Step 5: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing).
-		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp, bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
+		// Step 5: Lay the tick out and publish it (an all-zero-level snapshot publishes nothing), stamped with the photo's own time: the snapshot packet's
+		// send time is later than the live events that follow the photo, and the owner's book would refuse every one of them as older.
+		EmitTick(instrument, Tools::Timestamp(static_cast<int64_t>(snapshot.TransactTime)), sendingTimestamp, nicTimestamp, bidLevels, bidsCount, askLevels, asksCount, /*allowEmpty*/ false);
 
 		// Step 6: Drop any half-gathered stale event and sync — at the photo's position or the highest
 		// gathered number, whichever the book now actually reflects.
@@ -764,13 +999,21 @@ private:
 		++SnapshotResyncs;
 	}
 
+	// The exchange time to stamp on what goes to the owner for one instrument: never older than the last one handed over. The owner's book refuses an
+	// older book change or trade without a word, so a book change gathered before a trade published mid-packet, or a live event after a snapshot photo, would be lost.
+	static Tools::Timestamp Stamp(Instrument& instrument, Tools::Timestamp exchangeTimestamp)
+	{
+		instrument.LastExchangeTimestamp = std::max(instrument.LastExchangeTimestamp, exchangeTimestamp);
+		return instrument.LastExchangeTimestamp;
+	}
+
 	// Lay one market-by-price tick out in the shared buffer (header, bids, asks) and hand it to the owner; the sole publish funnel, `allowEmpty` true lets a dirty zero-level slot still close an event.
-	void EmitTick(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount, const Data::Level* asks, int32_t asksCount, bool allowEmpty)
+	void EmitTick(Instrument& instrument, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, const Data::Level* bids, int32_t bidsCount, const Data::Level* asks, int32_t asksCount, bool allowEmpty)
 	{
 		Data::MarketByPrice& tick = *reinterpret_cast<Data::MarketByPrice*>(_tickBuffer);
 		tick.TickHeader = Data::TickHeader
 		{
-			.TickType = Data::TickType::MarketByPriceUpdate, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp,
+			.TickType = Data::TickType::MarketByPriceUpdate, .InstrumentId = instrument.InstrumentId, .ExchangeTimestamp = Stamp(instrument, exchangeTimestamp), .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp,
 		};
 		tick.BidsCount = bidsCount;
 		tick.AsksCount = asksCount;
@@ -794,12 +1037,13 @@ private:
 		const int32_t asksCount = ReadSide(instrument.InstrumentId, false, askRemovals, MaxTickLevels);
 		for (int32_t i = 0; i < asksCount; ++i)
 			askRemovals[i].Quantity = 0;
-		EmitTick(instrument.InstrumentId, sendingTimestamp, sendingTimestamp, nicTimestamp, current, bidsCount, askRemovals, asksCount, /*allowEmpty*/ false);
+		EmitTick(instrument, sendingTimestamp, sendingTimestamp, nicTimestamp, current, bidsCount, askRemovals, asksCount, /*allowEmpty*/ false);
 		instrument.LastRptSeq = 0;
 	}
 
-	// Publish every touched instrument whose gathered state is whole (its last event closed), then clear
-	// its event state; an instrument mid-event stays dirty for the next packet.
+	// Publish every touched instrument and clear what it published. One whose event closed resets; one whose event is still open
+	// publishes what it has now and stays dirty for the close, unless its trade restatements await the book message or its book
+	// looks crossed, in which case it waits whole for the close.
 	void Flush(Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		size_t carried = 0;
@@ -807,13 +1051,23 @@ private:
 		{
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			Pending& pending = _pending[static_cast<size_t>(slot)];
-			if (!pending.Committed)
+			const bool closed = pending.Committed;
+
+			// Step 1: An open event whose trade has restated prices waits for its book message: the server already took the trade's lots,
+			// and publishing the restatement now would put them back until the next packet.
+			if (!closed && pending.AwaitingBook)
 			{
 				_dirty[carried++] = slot;
 				continue;
 			}
 
-			// Step 1: Enforce the venue's window. An insert that pushes the bottom level out carries no
+			// Step 2: The order events go first, so the owner holds both books when the price tick arrives; an open event's are partial. A close
+			// with no events left still goes out when part of the event went before it or the event traded, so the owner always sees the close.
+			OrderEvents* orderEvents = _orderEvents[static_cast<size_t>(slot)].get();
+			if (orderEvents != nullptr && (orderEvents->Any() || (closed && (pending.OrdersOpen || pending.OrdersTraded))))
+				EmitOrders(slot, /*isPartial*/ !closed, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp);
+
+			// Step 3: Enforce the venue's window. An insert that pushes the bottom level out carries no
 			// delete for it — the shift is the removal — so any merged level past the window is emitted as one.
 			int32_t bestBidTicks = 0;
 			int32_t bestAskTicks = 0;
@@ -822,29 +1076,44 @@ private:
 			TrimBeyondDepth(instrument, pending, true, bestBidTicks, hasBid);
 			TrimBeyondDepth(instrument, pending, false, bestAskTicks, hasAsk);
 
-			// Step 2: Only continuous trading matches every cross the moment it forms, so only there is a crossed or
+			// Step 4: Only continuous trading matches every cross the moment it forms, so only there is a crossed or
 			// locked book a phantom at the touch — whatever caused it, publishing it would hand the strategy an
 			// arbitrage that does not exist: hold the last good book and resync. In pre-open, a halt, or a state not
-			// yet known, orders rest unmatched and a crossed book is the real one, so it publishes.
-			if (pending.TradingStatus == Data::TradingStatus::Open && hasBid && hasAsk && bestBidTicks >= bestAskTicks)
+			// yet known, orders rest unmatched and a crossed book is the real one, so it publishes. An open event
+			// crossed so far is judged at its close instead: the rest of the event may still uncross it.
+			const Data::TradingStatus tradingStatus = closed ? pending.TradingStatus : instrument.TradingStatus;
+			if (tradingStatus == Data::TradingStatus::Open && hasBid && hasAsk && bestBidTicks >= bestAskTicks)
 			{
+				if (!closed)
+				{
+					_dirty[carried++] = slot;
+					continue;
+				}
 				MarkStale(instrument, CrossedResyncs, "bid and ask crossed");
-				pending.BidsCount = 0;
-				pending.AsksCount = 0;
-				pending.Dirty = false;
-				pending.Committed = false;
+				pending.Clear();
 				continue;
 			}
 
-			// Step 3: Assemble and publish the update tick — even all-zero-level, since a dirty slot still closes the event.
-			EmitTick(instrument.InstrumentId, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
-			         /*allowEmpty*/ true);
+			// Step 5: Assemble and publish the update tick. A closed event publishes even with no levels, since the tick closes it, unless
+			// its book already went out early or it only moved orders below the venue's levels (its market-by-order message closed it,
+			// and an empty price tick would only wake the owner for nothing). An open event publishes only levels.
+			EmitTick(instrument, Tools::Timestamp(static_cast<int64_t>(pending.TransactTime)), sendingTimestamp, nicTimestamp, pending.Bids, pending.BidsCount, pending.Asks, pending.AsksCount,
+			         /*allowEmpty*/ closed && orderEvents == nullptr && !pending.PublishedEarly);
 
-			// Step 4: Reset the slot for the next event.
+			// Step 6: A closed event resets the slot; an open one forgets what it published and stays carried for its close.
+			if (closed)
+			{
+				pending.Clear();
+				continue;
+			}
+			if (pending.BidsCount + pending.AsksCount > 0)
+			{
+				EarlyPublishes += pending.PublishedEarly ? 0 : 1;
+				pending.PublishedEarly = true;
+			}
 			pending.BidsCount = 0;
 			pending.AsksCount = 0;
-			pending.Dirty = false;
-			pending.Committed = false;
+			_dirty[carried++] = slot;
 		}
 		_dirty.resize(carried);
 	}
@@ -853,9 +1122,10 @@ private:
 	// window. CME's market-by-price book is a fixed-depth window with positional semantics: an insert
 	// shifts the bottom level off the book without a delete of its own, so a price-keyed book that only
 	// applies explicit changes accumulates a tail of dead levels below the window — dead exactly because
-	// the venue will never mention them again. Runs once per dirty instrument per event; the sides are
-	// tens of levels, so the quadratic scans are cheaper than any structure they would replace. A removal
-	// beyond what the pending side can hold is dropped and caught by the next event's trim.
+	// the venue will never mention them again. Runs before a removal that follows a new level (CME's book
+	// dropped its bottom then) and once per dirty instrument per event; the sides are tens of levels, so the quadratic scans
+	// are cheaper than any structure they would replace. A removal beyond what the pending side can hold
+	// sends the book back to its snapshot.
 	void TrimBeyondDepth(Instrument& instrument, Pending& pending, bool isBid, int32_t& bestSurvivorTicks, bool& hasSurvivor)
 	{
 		bestSurvivorTicks = 0;
@@ -910,8 +1180,8 @@ private:
 			}
 	}
 
-	// Feed the order events piggybacked on a book message to the queue tracker; each references the level entry naming its instrument, side, and price.
-	void FeedOrderEntries(MDIncrementalRefreshBookGroups& groups, Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries>& entries, uint64_t transactTime)
+	// Feed the order events piggybacked on a book message to the queue tracker and the instrument's order table; each references the level entry naming its instrument, side, and price.
+	void FeedOrderEntries(MDIncrementalRefreshBookGroups& groups, Sbe::GroupReader<MDIncrementalRefreshBook_NoMDEntries>& entries, uint64_t transactTime, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		for (const MDIncrementalRefreshBook_NoOrderIDEntries& orderEntry : groups.NoOrderIDEntries())
 		{
@@ -926,15 +1196,20 @@ private:
 			if (slot < 0)
 				continue;
 
-			// Step 2: Hand it over in the order path's tick scale.
+			// Step 2: Hand it over in the order path's tick scale; an order at a price no book can hold leaves the books (a delete of an order never held changes nothing).
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
-			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(level.MDEntryPx.Mantissa));
-			Queue.OnOrderEvent(level.SecurityID, isBid, ticks, orderEntry.OrderID, orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, orderEntry.OrderUpdateAction, transactTime);
+			const std::optional<int32_t> orderTicks = TicksOf(instrument, level.MDEntryPx.Mantissa);
+			const int32_t ticks = orderTicks.value_or(0);
+			const OrderUpdateAction action = orderTicks.has_value() ? orderEntry.OrderUpdateAction : OrderUpdateAction::Delete;
+			if (Queue.HasOrders())
+				Queue.OnOrderEvent(level.SecurityID, isBid, ticks, orderEntry.OrderID, orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, action, transactTime);
+			if (instrument.Source == BookSource::Orders)
+				GatherOrder(slot, isBid, ticks, orderEntry.OrderID, orderEntry.MDOrderPriority, orderEntry.MDDisplayQty, action, transactTime, sendingTimestamp, nicTimestamp);
 		}
 	}
 
-	// Feed the standalone order events to the queue tracker (the full-depth stream: changes below the visible window arrive only here).
-	void FeedStandaloneOrderEntries(const MDIncrementalRefreshOrderBook& orderBook)
+	// Feed the standalone order events to the queue tracker and the instrument's order table (the full-depth stream: changes below the visible window arrive only here).
+	void FeedStandaloneOrderEntries(const MDIncrementalRefreshOrderBook& orderBook, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
 	{
 		for (const MDIncrementalRefreshOrderBook_NoMDEntries& entry : MDIncrementalRefreshOrderBookGroups::Of(orderBook).NoMDEntries())
 		{
@@ -947,9 +1222,11 @@ private:
 			if (slot < 0)
 				continue;
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
-			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
+			const std::optional<int32_t> orderTicks = TicksOf(instrument, entry.MDEntryPx.Mantissa);
+			const int32_t ticks = orderTicks.value_or(0);
 
-			// This message speaks in level actions; translate to order actions (bulk window-shift actions carry no order detail and do not occur here).
+			// This message speaks in level actions; translate to order actions (bulk window-shift actions carry no order detail and do not occur here). An order
+			// at a price no book can hold leaves the books (a delete of an order never held changes nothing).
 			OrderUpdateAction action;
 			switch (entry.MDUpdateAction)
 			{
@@ -958,8 +1235,154 @@ private:
 				case MDUpdateAction::Delete: action = OrderUpdateAction::Delete; break;
 				default: continue;
 			}
-			Queue.OnOrderEvent(entry.SecurityID, isBid, ticks, entry.OrderID, entry.MDOrderPriority, entry.MDDisplayQty, action, orderBook.TransactTime);
+			action = orderTicks.has_value() ? action : OrderUpdateAction::Delete;
+			if (Queue.HasOrders())
+				Queue.OnOrderEvent(entry.SecurityID, isBid, ticks, entry.OrderID, entry.MDOrderPriority, entry.MDDisplayQty, action, orderBook.TransactTime);
+			if (instrument.Source == BookSource::Orders)
+				GatherOrder(slot, isBid, ticks, entry.OrderID, entry.MDOrderPriority, entry.MDDisplayQty, action, orderBook.TransactTime, sendingTimestamp, nicTimestamp);
 		}
+	}
+
+	// Apply one order state to the channel's table, gathering its events for the instrument, and note the instrument as touched by the
+	// event; a side that cannot take another order state goes out now as a partial update, and a full table starts the channel's orders over.
+	void GatherOrder(int32_t slot, bool isBid, int32_t ticks, uint64_t orderId, uint64_t priority, int32_t quantity, OrderUpdateAction action, uint64_t transactTime, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
+	{
+		OrderEvents& orderEvents = *_orderEvents[static_cast<size_t>(slot)];
+		if (!_orderTable->Apply(isBid, ticks, orderId, priority, quantity, action, orderEvents))
+		{
+			OverflowOrders();
+			return;
+		}
+		MarkDirty(slot, _pending[static_cast<size_t>(slot)], transactTime);
+		if (orderEvents.Full())
+			EmitOrders(slot, /*isPartial*/ true, Tools::Timestamp(static_cast<int64_t>(transactTime)), sendingTimestamp, nicTimestamp);
+	}
+
+	// Hand the instrument's gathered order events to the owner in place, and clear them; a partial hand-over leaves the close owing a closing call.
+	void EmitOrders(int32_t slot, bool isPartial, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
+	{
+		OrderEvents& orderEvents = *_orderEvents[static_cast<size_t>(slot)];
+		_pending[static_cast<size_t>(slot)].OrdersOpen |= isPartial;
+		if (OnOrders)
+			OnOrders(_instruments[static_cast<size_t>(slot)].InstrumentId, isPartial, exchangeTimestamp, sendingTimestamp, nicTimestamp, std::span<const Data::Order>(orderEvents.Bids, static_cast<size_t>(orderEvents.BidsCount)),
+			         std::span<const Data::Order>(orderEvents.Asks, static_cast<size_t>(orderEvents.AsksCount)));
+		orderEvents.Clear();
+	}
+
+	// Start the channel's orders over because the order table's overflow map is full: it can no longer say which orders rest.
+	void OverflowOrders()
+	{
+		++OrderTableOverflows;
+		std::cout << "BookBuilder: the order table's overflow holds " << _orderTable->OverflowCount() << " orders and is full — the channel's orders start over.\n";
+		ForgetOrders();
+	}
+
+	// Forget the channel's orders and every gathered event, and tell the owner for each kept instrument: a packet gap or channel
+	// reset lost events the price levels cannot give back, and a full table can no longer say which orders rest. Every kept
+	// instrument awaits its order-book photo again, from the packet being walked on, and removals leave tombstones until then.
+	void ForgetOrders()
+	{
+		if (_orderTable == nullptr)
+			return;
+		_orderTable->Clear();
+		_orderTable->SetTombstoning(true);
+		_photoAnchorPending = true;
+		for (int32_t slot = 0; slot < static_cast<int32_t>(_orderEvents.size()); ++slot)
+		{
+			if (_orderEvents[static_cast<size_t>(slot)] == nullptr)
+				continue;
+			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+			_unseededCount += instrument.OrdersSeeded ? 1 : 0;
+			instrument.OrdersSeeded = false;
+			instrument.OrderPhotoFromPacketSeqNum = UINT32_MAX;
+			instrument.OrderPhotoNextChunk = 0;
+			_orderEvents[static_cast<size_t>(slot)]->Clear();
+			++OrderResets;
+			if (OnMarketByOrderReset)
+				OnMarketByOrderReset(instrument.InstrumentId);
+		}
+	}
+
+	// Anchor the photos of the books gone stale and of the instruments whose orders were forgotten or first kept: a photo of this packet or a later one is usable.
+	void AnchorPhotos(uint32_t packetSeqNum)
+	{
+		_photoAnchorPending = false;
+		for (Instrument& instrument : _instruments)
+		{
+			if (instrument.BookPhotoFromPacketSeqNum == UINT32_MAX)
+				instrument.BookPhotoFromPacketSeqNum = packetSeqNum;
+			if (instrument.Source == BookSource::Orders && instrument.OrderPhotoFromPacketSeqNum == UINT32_MAX)
+				instrument.OrderPhotoFromPacketSeqNum = packetSeqNum;
+		}
+	}
+
+	// Fill in one instrument's orders from one chunk of its order-book photo, the last chunk making them whole. The photo reflects one
+	// incremental packet, the same for all its chunks: one older than the table's anchor could show orders the table saw removed before
+	// it began, and one the live feed has not reached could show orders that will arrive again, so either is refused for the next cycle's.
+	// The chunks are taken in order from the first; what a broken photo already added stays, since each such order was resting at the
+	// photo's packet and untouched since, and the next cycle's photo finds it known.
+	void SeedFromOrderSnapshot(const SnapshotFullRefreshOrderBook& photo, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp)
+	{
+		// Step 1: Only an instrument kept by its orders and still awaiting them.
+		const int32_t slot = Get(photo.SecurityID);
+		if (slot < 0)
+			return;
+		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
+		if (instrument.Source != BookSource::Orders || instrument.OrdersSeeded)
+			return;
+
+		// Step 2: A first chunk opens the photo if its packet is usable; any other chunk must be the next one of the open photo.
+		if (photo.CurrentChunk == 1)
+		{
+			const bool usable = photo.LastMsgSeqNumProcessed >= instrument.OrderPhotoFromPacketSeqNum && photo.LastMsgSeqNumProcessed <= _lastPacketSeqNum;
+			OrderSnapshotRefusals += usable ? 0 : 1;
+			instrument.OrderPhotoPacketSeqNum = photo.LastMsgSeqNumProcessed;
+			instrument.OrderPhotoNextChunk = usable ? 1 : 0;
+		}
+		if (instrument.OrderPhotoNextChunk == 0)
+			return;
+		if (photo.CurrentChunk != instrument.OrderPhotoNextChunk || photo.LastMsgSeqNumProcessed != instrument.OrderPhotoPacketSeqNum)
+		{
+			++OrderSnapshotRefusals;
+			instrument.OrderPhotoNextChunk = 0;
+			return;
+		}
+
+		// Step 3: Every order the table has never seen goes in as an arrival, in the order path's tick scale.
+		OrderEvents& orderEvents = *_orderEvents[static_cast<size_t>(slot)];
+		const Tools::Timestamp exchangeTimestamp = std::max(instrument.LastExchangeTimestamp, Tools::Timestamp(static_cast<int64_t>(photo.TransactTime)));
+		for (const SnapshotFullRefreshOrderBook_NoMDEntries& entry : SnapshotFullRefreshOrderBookGroups::Of(photo).NoMDEntries())
+		{
+			const bool isBid = entry.MDEntryType == MDEntryTypeBook::Bid;
+			if ((!isBid && entry.MDEntryType != MDEntryTypeBook::Offer) || entry.MDEntryPx.Mantissa == INT64_MAX || entry.MDDisplayQty <= 0)
+				continue;
+			const std::optional<int32_t> ticks = TicksOf(instrument, entry.MDEntryPx.Mantissa);
+			if (!ticks.has_value())
+				continue;   // an order at a price no book can hold is left out
+			if (!_orderTable->Seed(isBid, *ticks, entry.OrderID, entry.MDOrderPriority, entry.MDDisplayQty, orderEvents))
+			{
+				OverflowOrders();
+				return;
+			}
+			if (orderEvents.Full())
+				EmitOrders(slot, /*isPartial*/ true, exchangeTimestamp, sendingTimestamp, nicTimestamp);
+		}
+
+		// Step 4: The chunk's arrivals go out as part of an update the seeding closes; the last chunk makes the orders whole and tells the owner.
+		if (orderEvents.Any())
+			EmitOrders(slot, /*isPartial*/ true, exchangeTimestamp, sendingTimestamp, nicTimestamp);
+		if (photo.CurrentChunk < photo.NoChunks)
+		{
+			++instrument.OrderPhotoNextChunk;
+			return;
+		}
+		instrument.OrdersSeeded = true;
+		instrument.OrderPhotoNextChunk = 0;
+		++OrderSnapshotSeeds;
+		if (--_unseededCount == 0)
+			_orderTable->SetTombstoning(false);
+		if (OnMarketByOrderSeeded)
+			OnMarketByOrderSeeded(instrument.InstrumentId);
 	}
 
 	// Publish a trade summary as the server's trades: one per instrument and aggressor, one level per price, the lots at a price summed. Entries
@@ -980,6 +1403,9 @@ private:
 			Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 			if (!BumpRptSeq(instrument, _recovery[static_cast<size_t>(slot)], entry.RptSeq) || entry.MDUpdateAction != MDUpdateAction::New)
 				continue;
+			const std::optional<int32_t> ticks = TicksOf(instrument, entry.MDEntryPx.Mantissa);
+			if (!ticks.has_value())
+				continue;   // a price no book can hold: left out, counted (the backtest stops on it)
 			const int8_t direction = entry.AggressorSide == AggressorSide::Buy ? int8_t(1) : entry.AggressorSide == AggressorSide::Sell ? int8_t(-1) : int8_t(0);
 
 			// Step 2: Another instrument or aggressor, or a full trade, sends the open one first.
@@ -992,14 +1418,13 @@ private:
 			openDirection = direction;
 
 			// Step 3: The price's lots, added to its level if the trade already holds it.
-			const int32_t ticks = static_cast<int32_t>(instrument.TickDivider.ToTicks(entry.MDEntryPx.Mantissa));
 			int32_t i = 0;
-			while (i < levelsCount && levels[i].Ticks != ticks)
+			while (i < levelsCount && levels[i].Ticks != *ticks)
 				++i;
 			if (i < levelsCount)
 				levels[i].Quantity += entry.MDEntrySize;
 			else
-				levels[levelsCount++] = Data::Level{ticks, entry.MDEntrySize};
+				levels[levelsCount++] = Data::Level{*ticks, entry.MDEntrySize};
 		}
 		if (openSlot >= 0)
 			EmitTrade(openSlot, openDirection, levelsCount, exchangeTimestamp, sendingTimestamp, nicTimestamp);
@@ -1012,7 +1437,7 @@ private:
 	{
 		Instrument& instrument = _instruments[static_cast<size_t>(slot)];
 		Data::Trade& trade = *reinterpret_cast<Data::Trade*>(_tradeBuffer);
-		trade = Data::Trade(instrument.InstrumentId, exchangeTimestamp, sendingTimestamp, nicTimestamp, direction, levelsCount);
+		trade = Data::Trade(instrument.InstrumentId, Stamp(instrument, exchangeTimestamp), sendingTimestamp, nicTimestamp, static_cast<Data::AggressorSide>(direction), levelsCount);   // the library keeps the direction's +1, -1 and 0
 		const std::span<const uint8_t> src(_tradeBuffer, static_cast<size_t>(trade.SizeOf()));
 
 		// Step 1: The restatement, on the side the aggressor traded against: a book still awaiting its snapshot is rebuilt whole, and a trade with no aggressor moves no book.
@@ -1031,10 +1456,20 @@ private:
 					break;
 				}
 				MarkDirty(slot, pending, static_cast<uint64_t>(exchangeTimestamp.NanosSinceEpoch));
+				pending.AwaitingBook = true;
 			}
 		}
 
-		// Step 2: The trade itself.
+		// Step 2: An instrument kept by its orders owes its owner a closing call for this event even if no order moves, so the owner can restate
+		// the traded prices on the book it built from them: the server takes the lots off whichever book it shows.
+		if (instrument.Source == BookSource::Orders && direction != 0)
+		{
+			Pending& pending = _pending[static_cast<size_t>(slot)];
+			MarkDirty(slot, pending, static_cast<uint64_t>(exchangeTimestamp.NanosSinceEpoch));
+			pending.OrdersTraded = true;
+		}
+
+		// Step 3: The trade itself.
 		if (OnTrade)
 			OnTrade(trade, src);
 	}

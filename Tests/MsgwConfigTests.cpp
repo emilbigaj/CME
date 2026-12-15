@@ -88,7 +88,13 @@ int main(int argc, char** argv)
 			try
 			{
 				for (const Server::MarketSegmentAllocation& allocation : Server::MarketSegmentAllocations::Load(argv[3]).Segments)
+				{
 					connected.push_back(allocation.MarketSegmentId);
+					std::cout << "   served: " << allocation.Name << " segment " << allocation.MarketSegmentId << ", channels";
+					for (const Server::MarketDataChannelAllocation& channel : allocation.Channels)
+						std::cout << " " << channel.ChannelId << (channel.BuildsFromOrders ? " (books from orders)" : "");
+					std::cout << "\n";
+				}
 			}
 			catch (const std::exception& error)
 			{

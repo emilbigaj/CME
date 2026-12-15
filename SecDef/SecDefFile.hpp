@@ -8,11 +8,14 @@
 // Each line is a list of tag=value fields split on the start-of-heading byte (0x01), read once at
 // start-up (a cold path), so clarity beats speed. Futures are built as read; a spread is resolved
 // afterwards from its two already-parsed leg futures, so its header can carry each leg's expiry. The
-// HFT header carries no exchange ids, so each record keeps the three CME values the order and
-// market-data paths need: the SecurityID (names it on the wire), MarketSegmentID (which order
-// gateway), and Channel (which market-data feed).
+// header's definition carries the SecurityID (as ExchangeInstrumentId); each record keeps beside it
+// the CME values the order and market-data paths need that the header does not: MarketSegmentID
+// (which order gateway), Channel (which market-data feed) and the book window. What a price move is
+// worth and how a product settles are not in the file at all: they come from the week's product
+// summary (Products.json), and a product it cannot price is stamped 0, which the server refuses to trade.
 
 #include "Instrument.hpp"   // Data::InstrumentHeader256 / FutureHeader / LeggedHeader
+#include "Products.hpp"     // SecDef::Products
 #include "String.hpp"       // Tools::String8
 #include "Timestamp.hpp"    // Tools::Timestamp
 
@@ -46,8 +49,9 @@ struct SecDef
 	bool IsCurrencyKnown = true;        // the header's Currency is CME's: false when the library's Currency enum has no such currency, and the header then reads USD
 	int32_t LongLegSecurityID = 0;      // spread only: the buy leg's SecurityID
 	int32_t ShortLegSecurityID = 0;     // spread only: the sell leg's SecurityID
-	Tools::Timestamp LongMaturityDate{};    // spread only: the buy leg's expiry (the catalog header names its legs by id, not date)
-	Tools::Timestamp ShortMaturityDate{};   // spread only: the sell leg's expiry
+	int32_t FirstLegSecurityID = 0;     // spread only: the leg CME lists first, which the catalog names first
+	Tools::Timestamp LongMaturityDate{};    // spread only: the buy leg's last trade (the catalog header names its legs by id, not date)
+	Tools::Timestamp ShortMaturityDate{};   // spread only: the sell leg's last trade
 
 	// Today's price band (conventional prices); an order outside [Low, High] is rejected, the reference the prior settlement.
 	double LowLimitPrice = 0.0;         // tag 1148 — lowest valid order price today
@@ -55,15 +59,15 @@ struct SecDef
 	double ReferencePrice = 0.0;        // tag 1150 — prior settlement price
 
 	// The exchange SecurityID and price scale live on the catalog header; read them straight from it so nothing is stored twice.
-	int32_t SecurityID() const { return InstrumentHeader256.AsInstrumentHeader().ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
-	double TickSize() const { return InstrumentHeader256.AsInstrumentHeader().TickSize; }                  // conventional (display) tick
-	double DisplayFactor() const { return InstrumentHeader256.AsInstrumentHeader().DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
+	int32_t SecurityID() const { return InstrumentHeader256.AsInstrumentHeader().Definition.ExchangeInstrumentId; }   // CME tag 48 — names the instrument on every order
+	double TickSize() const { return InstrumentHeader256.AsInstrumentHeader().TickSize; }                             // conventional (display) tick
+	double DisplayFactor() const { return InstrumentHeader256.AsInstrumentHeader().Definition.DisplayFactor; }        // CME tag 9787 — Globex wire price x this = conventional price
 
-	// The expiry this instrument is filed under: a future's own, a spread's nearer leg.
+	// The expiry this instrument is filed under: a future's last trade, a spread's nearer leg's.
 	Tools::Timestamp Maturity() const
 	{
-		if (InstrumentHeader256.Base.InstrumentType != Data::InstrumentType::Spread)
-			return InstrumentHeader256.AsFuture().MaturityDate;
+		if (InstrumentHeader256.Base.Definition.InstrumentType != Data::InstrumentType::Spread)
+			return InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
 		return LongMaturityDate < ShortMaturityDate ? LongMaturityDate : ShortMaturityDate;
 	}
 };
@@ -75,10 +79,11 @@ class SecDefFile
 	std::unordered_map<std::string, int32_t> _bySymbol;   // exchange symbol -> SecurityID
 	size_t _futureCount = 0;
 	size_t _spreadCount = 0;
+	size_t _unpricedFutureCount = 0;   // futures the product summary could not price (PointValue 0): listed, never tradeable
 
 public:
-	// Read and parse the whole file. Throws if it cannot be opened.
-	static SecDefFile Load(const std::filesystem::path& filePath)
+	// Read and parse the whole file, pricing each product from the week's summary (empty: nothing priced). Throws if it cannot be opened.
+	static SecDefFile Load(const std::filesystem::path& filePath, const Products& products = Products{})
 	{
 		// Step 1: Open the file.
 		std::ifstream stream(filePath);
@@ -95,10 +100,11 @@ public:
 			std::optional<Parsed> parsed = ParseLine(line);
 			if (!parsed)
 				continue;
+			const Product* product = products.Get(parsed->Exchange, parsed->Root);
 			if (parsed->Kind == InstrumentKind::Future)
-				file.AddInstrument(BuildFuture(*parsed), parsed->Symbol);
+				file.AddInstrument(BuildFuture(*parsed, product), parsed->Symbol);
 			else
-				pendingSpreads.push_back(BuildSpreadShell(*parsed));
+				pendingSpreads.push_back(BuildSpreadShell(*parsed, product));
 		}
 
 		// Step 3: Second pass — resolve each spread's legs against the futures, then add it.
@@ -118,7 +124,7 @@ public:
 
 		// Step 6: A spread's catalog header names its legs by those positions, so link them last.
 		for (SecDef& instrument : file._instruments)
-			if (instrument.InstrumentHeader256.Base.InstrumentType == Data::InstrumentType::Spread)
+			if (instrument.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Spread)
 				file.LinkSpreadLegs(instrument);
 
 		return file;
@@ -128,8 +134,8 @@ public:
 	// so the order is total and one file always yields one catalog.
 	static bool IsBefore(const SecDef& left, const SecDef& right)
 	{
-		const Data::InstrumentHeader& leftHeader = left.InstrumentHeader256.AsInstrumentHeader();
-		const Data::InstrumentHeader& rightHeader = right.InstrumentHeader256.AsInstrumentHeader();
+		const Data::InstrumentDefinition& leftHeader = left.InstrumentHeader256.AsInstrumentHeader().Definition;
+		const Data::InstrumentDefinition& rightHeader = right.InstrumentHeader256.AsInstrumentHeader().Definition;
 		if (leftHeader.Exchange != rightHeader.Exchange)
 			return leftHeader.Exchange < rightHeader.Exchange;
 		if (leftHeader.Root != rightHeader.Root)
@@ -142,6 +148,7 @@ public:
 	const std::vector<SecDef>& Instruments() const { return _instruments; }
 	size_t FutureCount() const { return _futureCount; }
 	size_t SpreadCount() const { return _spreadCount; }
+	size_t UnpricedFutureCount() const { return _unpricedFutureCount; }
 
 	// Find an instrument by its exchange SecurityID, or null if we did not load it.
 	const SecDef* GetBySecurityId(int32_t securityId) const
@@ -181,6 +188,8 @@ private:
 		std::string Root;
 		std::string SecurityGroup;
 		std::string Currency;
+		std::string MaturityMonthYear;    // tag 200: the contract's period, yyyyMM, yyyyMMdd or yyyyMMwN
+		int32_t UnderlyingProduct = 0;    // tag 462: the asset class, as the library's AssetClass numbers it
 		double MinPriceIncrement = 0.0;   // tag 969, in the instrument's raw price units
 		double DisplayFactor = 1.0;       // tag 9787, raw price x this = conventional (display) price
 		double Multiplier = 0.0;
@@ -237,6 +246,7 @@ private:
 			return std::nullopt;
 
 		// Step 4: Fall back to the contract month for the expiry if no expiration event was given.
+		p.MaturityMonthYear = maturity;
 		if (p.Maturity.NanosSinceEpoch == 0 && maturity.size() >= 6)
 			p.Maturity = Tools::Timestamp(static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(0, 4))), static_cast<int32_t>(ParseInt(std::string_view(maturity).substr(4, 2))), 1);
 		return p;
@@ -263,6 +273,7 @@ private:
 			case 969:  p.MinPriceIncrement = ParseDouble(value); break;                  // MinPriceIncrement (raw)
 			case 9787: p.DisplayFactor = ParseDouble(value); break;                      // DisplayFactor (raw->display)
 			case 1147: p.Multiplier = ParseDouble(value); break;                         // UnitOfMeasureQty
+			case 462:  p.UnderlyingProduct = static_cast<int32_t>(ParseInt(value)); break;   // UnderlyingProduct (asset class)
 			case 1148: p.LowLimitRaw = ParseDouble(value); break;                        // LowLimitPrice (raw)
 			case 1149: p.HighLimitRaw = ParseDouble(value); break;                       // HighLimitPrice (raw)
 			case 1150: p.ReferenceRaw = ParseDouble(value); break;                       // TradingReferencePrice (raw)
@@ -285,27 +296,30 @@ private:
 		return (legs[0].Side == 1 && legs[1].Side == 2) || (legs[0].Side == 2 && legs[1].Side == 1);
 	}
 
-	// Fill the shared part of an instrument header (identity, venue, price scale).
-	static void FillCommon(Data::InstrumentHeader& header, const Parsed& p, Data::InstrumentType type)
+	// Fill the shared part of an instrument header: the catalog's definition (identity, venue, value, price scale) and the run-time grid.
+	static void FillCommon(Data::InstrumentHeader& header, const Parsed& p, Data::InstrumentType type, const Product* product)
 	{
-		header.Header = Data::Header<Data::InstrumentType>(Data::InstrumentType::Instrument);
-		header.InstrumentType = type;
-		header.CoreGroupId = 255;                 // assigned per server segment map at commit time
-		header.Exchange = Tools::String8(p.Exchange);
-		header.Root = Tools::String8(p.Root);
-		header.ExchangeInstrumentId = p.SecurityID;   // CME tag 48 — the exchange SecurityID
+		header = Data::InstrumentHeader{};   // the header's own defaults, never the zeroed row's (a zeroed band reads as 0/0, not none), as every producer starts a row
+		Data::InstrumentDefinition& definition = header.Definition;
+		definition.InstrumentType = type;
 		// CME tag 15, as the library's Currency names it; one it does not name stays USD here and is marked unknown on the record, so the server keeps it out of trading rather than value it in dollars.
-		header.Currency = magic_enum::enum_cast<Data::Currency>(p.Currency).value_or(Data::Currency::USD);
+		definition.Currency = magic_enum::enum_cast<Data::Currency>(p.Currency).value_or(Data::Currency::USD);
+		definition.TickRuleType = Data::TickRuleType::None;   // no future or calendar spread carries CME's variable tick rule (tag 6350)
+		definition.Exchange = Tools::String8(p.Exchange);
+		definition.Root = Tools::String8(p.Root);
 		// CME tag 1151 — the product group CME counts message efficiency under (MNQ shares NQ's, MES has its own MS); the few longer than the field's four characters (single-stock futures such as STSLA) are trimmed to four.
-		header.ProductGroupRoot = Tools::String4(p.SecurityGroup.substr(0, Tools::String4::Capacity));
-		header.InstrumentHeaderId = -1;         // assigned when committed to the server catalog
-		header.InstrumentId = -1;               // assigned when a client allocates it
+		definition.ProductGroupRoot = Tools::String4(p.SecurityGroup.substr(0, Tools::String4::Capacity));
+		definition.ExchangeInstrumentId = p.SecurityID;   // CME tag 48 — the exchange SecurityID
+		definition.PointValue = product != nullptr ? product->PointValue : 0.0;   // the summary's, 0 when it could not price the product (refused at allocation)
+		// CME tag 1147 — one contract in its unit, 1 when absent; a spread's is 1, since its fills post to its legs (as the C# catalog builds both)
+		definition.Multiplier = type == Data::InstrumentType::Spread || p.Multiplier <= 0.0 ? 1.0 : p.Multiplier;
+		definition.DisplayFactor = p.DisplayFactor;       // CME tag 9787 — Globex wire price x this = conventional price
+		header.CoreGroupId = 255;                 // assigned per server segment map at commit time
+		header.InstrumentHeaderId = -1;           // assigned when committed to the server catalog
+		header.InstrumentId = -1;                 // assigned when a client allocates it
 		// Conventional (display) tick = raw increment x display factor (E-mini S&P 500: 25 x 0.01 = 0.25 index points).
-		const double tickSize = p.MinPriceIncrement * p.DisplayFactor;
-		header.TickSize = tickSize;
-		header.InverseTickSize = tickSize > 0.0 ? 1.0 / tickSize : 0.0;
-		header.DisplayFactor = p.DisplayFactor;       // CME tag 9787 — Globex wire price x this = conventional price
-		// Trading status starts Unknown (the zero-initialized default); the live feed sets it.
+		header.SetTickSize(p.MinPriceIncrement * p.DisplayFactor);
+		// Trading status starts Unknown and the price band unbounded (the defaults); the live feed sets both.
 	}
 
 	// Copy the routing ids and today's price band (scaled to conventional prices) onto a record; the exchange id and price scale are set on the header itself.
@@ -323,32 +337,59 @@ private:
 	}
 
 	// Build a future header from a parsed line.
-	static SecDef BuildFuture(const Parsed& p)
+	static SecDef BuildFuture(const Parsed& p, const Product* product)
 	{
 		SecDef secDef;
 		FillLoadedIds(secDef, p);
 
 		// The shared header first: the overlay accessors are guarded by the type it stamps.
-		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Future);
-		Data::FutureHeader& future = secDef.InstrumentHeader256.AsFuture();
-		future.Multiplier = p.Multiplier;
-		future.MaturityDate = p.Maturity;
+		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Future, product);
+		Data::FutureDefinition& future = secDef.InstrumentHeader256.AsFuture().Future;
+		future.LastTradeTimestamp = p.Maturity;
+		future.FirstPositionTimestamp = Tools::Timestamp::MinValue;   // the security definitions carry no first-intention day
+		future.Contract = ParseContractPeriod(p.MaturityMonthYear);
+		future.SettlementType = SettlementTypeOf(product);
+		future.AssetClass = magic_enum::enum_cast<Data::AssetClass>(static_cast<uint8_t>(p.UnderlyingProduct)).value_or(Data::AssetClass::Unknown);   // CME tag 462, numbered as the library numbers it
 		return secDef;
 	}
 
 	// Build the parts of a spread header known from its own line; its legs are resolved and linked later.
-	static SecDef BuildSpreadShell(const Parsed& p)
+	static SecDef BuildSpreadShell(const Parsed& p, const Product* product)
 	{
 		SecDef secDef;
 		FillLoadedIds(secDef, p);
 		secDef.LongLegSecurityID = p.Legs[0].Side == 1 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
 		secDef.ShortLegSecurityID = p.Legs[0].Side == 2 ? p.Legs[0].SecurityID : p.Legs[1].SecurityID;
+		secDef.FirstLegSecurityID = p.Legs[0].SecurityID;
 
-		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Spread);
-		Data::LeggedHeader& legged = secDef.InstrumentHeader256.AsLegged();
-		legged.Multiplier = p.Multiplier;   // vestigial on a spread: the legs carry theirs
-		legged.LegCount = 0;                // the legs are linked once catalog positions are fixed
+		FillCommon(secDef.InstrumentHeader256.Base, p, Data::InstrumentType::Spread, product);
+		secDef.InstrumentHeader256.AsLegged().LegCount = 0;   // the legs are linked once catalog positions are fixed
 		return secDef;
+	}
+
+	// The contract's period from CME tag 200: yyyyMMdd a day (a daily or weekly future is named by its day), anything else its month;
+	// empty when the tag is missing or malformed. The week form is an option's only, as the C# catalog names futures.
+	static Data::ContractPeriod ParseContractPeriod(std::string_view maturityMonthYear)
+	{
+		if (maturityMonthYear.size() < 6)
+			return Data::ContractPeriod();
+		const int16_t year = static_cast<int16_t>(ParseInt(maturityMonthYear.substr(0, 4)));
+		const uint8_t month = static_cast<uint8_t>(ParseInt(maturityMonthYear.substr(4, 2)));
+		if (maturityMonthYear.size() == 8 && std::all_of(maturityMonthYear.begin(), maturityMonthYear.end(), [](char c) { return c >= '0' && c <= '9'; }))
+			return Data::ContractPeriod(Data::PeriodType::Day, year, month, static_cast<uint8_t>(ParseInt(maturityMonthYear.substr(6, 2))));
+		return Data::ContractPeriod(Data::PeriodType::Month, year, month);
+	}
+
+	// How the product settles, from the Reference Data API's settlement method in the product summary.
+	static Data::SettlementType SettlementTypeOf(const Product* product)
+	{
+		if (product == nullptr || !product->SettleMethod)
+			return Data::SettlementType::Unknown;
+		if (*product->SettleMethod == "Financially Settled")
+			return Data::SettlementType::Cash;
+		if (*product->SettleMethod == "Deliverable")
+			return Data::SettlementType::Physical;
+		return Data::SettlementType::Unknown;
 	}
 
 	// Add a built instrument and index it by SecurityID and symbol.
@@ -356,8 +397,13 @@ private:
 	{
 		const int32_t securityId = secDef.SecurityID();
 		const size_t index = _instruments.size();
-		if (secDef.InstrumentHeader256.Base.InstrumentType == Data::InstrumentType::Future) ++_futureCount;
-		else ++_spreadCount;
+		if (secDef.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Future)
+		{
+			++_futureCount;
+			_unpricedFutureCount += secDef.InstrumentHeader256.Base.Definition.PointValue > 0 ? 0 : 1;
+		}
+		else
+			++_spreadCount;
 		_instruments.push_back(std::move(secDef));
 		_bySecurityId.emplace(securityId, index);
 		if (!symbol.empty())
@@ -372,21 +418,24 @@ private:
 		if (longLeg == nullptr || shortLeg == nullptr)
 			return;
 
-		spread.LongMaturityDate = longLeg->InstrumentHeader256.AsFuture().MaturityDate;
-		spread.ShortMaturityDate = shortLeg->InstrumentHeader256.AsFuture().MaturityDate;
+		spread.LongMaturityDate = longLeg->InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
+		spread.ShortMaturityDate = shortLeg->InstrumentHeader256.AsFuture().Future.LastTradeTimestamp;
 		AddInstrument(std::move(spread), "");   // spread symbols carry punctuation; look up by SecurityID
 	}
 
-	// Point a spread's catalog header at its legs' catalog positions, maturity-ascending like the ticker, the bought leg weighted +1 and the sold leg -1.
+	// Point a spread's catalog header at its legs' catalog positions, in CME's own leg order, the bought leg weighted +1 and the sold leg -1 (as the C# catalog builds it).
 	void LinkSpreadLegs(SecDef& spread) const
 	{
-		const Data::LegHeader longLeg{static_cast<int32_t>(_bySecurityId.at(spread.LongLegSecurityID)), 1};
-		const Data::LegHeader shortLeg{static_cast<int32_t>(_bySecurityId.at(spread.ShortLegSecurityID)), -1};
-		const bool longIsNearer = spread.LongMaturityDate <= spread.ShortMaturityDate;
 		Data::LeggedHeader& legged = spread.InstrumentHeader256.AsLegged();
 		legged.LegCount = 2;
-		legged.Leg0 = longIsNearer ? longLeg : shortLeg;
-		legged.Leg1 = longIsNearer ? shortLeg : longLeg;
+		legged.Leg0 = LegHeaderOf(spread.FirstLegSecurityID, spread);
+		legged.Leg1 = LegHeaderOf(spread.FirstLegSecurityID == spread.LongLegSecurityID ? spread.ShortLegSecurityID : spread.LongLegSecurityID, spread);
+	}
+
+	// One leg as the catalog names it: its row, and +1 bought or -1 sold.
+	Data::LegHeader LegHeaderOf(int32_t legSecurityId, const SecDef& spread) const
+	{
+		return Data::LegHeader{static_cast<int32_t>(_bySecurityId.at(legSecurityId)), legSecurityId == spread.LongLegSecurityID ? 1 : -1};
 	}
 
 	// ---- small parse helpers ----

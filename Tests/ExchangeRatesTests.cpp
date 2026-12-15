@@ -71,7 +71,7 @@ int main(int argc, char** argv)
 	for (const auto& [symbol, expected, known] : {std::tuple{std::string("NIYZ6"), Data::Currency::JPY, true}, std::tuple{std::string("NKDZ6"), Data::Currency::USD, true}, std::tuple{std::string("RPZ6"), Data::Currency::GBP, true}, std::tuple{std::string("RFZ6"), Data::Currency::CHF, true}})
 	{
 		const SecDef::SecDef* instrument = currencyOf(symbol);
-		Check(symbol + " " + (instrument ? instrument->Currency : std::string("missing")) + (known ? "" : " is marked unknown"), instrument != nullptr && instrument->InstrumentHeader256.AsInstrumentHeader().Currency == expected && instrument->IsCurrencyKnown == known);
+		Check(symbol + " " + (instrument ? instrument->Currency : std::string("missing")) + (known ? "" : " is marked unknown"), instrument != nullptr && instrument->InstrumentHeader256.AsInstrumentHeader().Definition.Currency == expected && instrument->IsCurrencyKnown == known);
 	}
 
 	std::cout << (g_failures == 0 ? "\nALL PASSED\n" : "\n" + std::to_string(g_failures) + " FAILED\n");

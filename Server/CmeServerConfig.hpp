@@ -142,6 +142,12 @@ struct CmeServerConfig
 		return GetWeeklyDirectoryPath() / "MSGW.json";
 	}
 
+	// The week's product summary: each futures product's point value (settled by two of CME's sources) and settlement method; absent when the week was staged without API credentials.
+	std::filesystem::path GetProductsFilePath() const
+	{
+		return GetWeeklyDirectoryPath() / "Products.json";
+	}
+
 	// CME's front month of every product (its Reference Data API's lead month), at the Config root because the roll moves it mid-week; absent without API credentials.
 	std::filesystem::path GetFrontMonthsFilePath() const
 	{

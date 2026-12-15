@@ -13,6 +13,8 @@
 #                 Messaging Efficiency Program scores a back month at a tenth), kept at the
 #                 environment's Config root rather than the week's directory because it moves at
 #                 the roll: refresh it daily after 16:00 Chicago, when CME's business date turns
+#   Products.json : the week's product summary, every futures product of the secdef joined with the
+#                 Reference Data API, with the point value two of CME's sources agree on
 #
 # Downloads are skipped when CME's copy has not changed: the compressed file is kept beside
 # the extracted one, stamped with CME's own modification time, and curl's time-conditional
@@ -155,5 +157,11 @@ fi
 # is skipped with a note; a refused or short answer fails the staging.
 echo "Fetching front months ($environment)..."
 "$(dirname "$0")/reference-data.py" "$environment" "/mnt/S/CME/$environment/Config/FrontMonths.json"
+
+# Step 8: the week's product summary — one row per futures product in the week's security definitions, joined with the
+# Reference Data API: identity, segment, channel, our core group, currency, contract size, tick, and a point value settled
+# only where two of CME's sources agree. Into the week's directory beside the secdef it was built from.
+echo "Writing product summary ($environment)..."
+"$(dirname "$0")/products.py" "$environment" "$configDir/secdef.dat" "/mnt/S/CME/$environment/Config/MarketSegmentAllocations.json" "$configDir/Products.json"
 
 echo "Done: $configDir"

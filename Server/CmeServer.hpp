@@ -28,6 +28,7 @@
 #include "LatencyName.hpp"
 #include "SecDefFile.hpp"
 #include "BookBuilder.hpp"
+#include "OrderBuiltBooks.hpp"
 #include "MDP3Config.hpp"
 #include "FeedArbitrator.hpp"
 #include "Socket.hpp"
@@ -97,6 +98,23 @@ class BasicCmeServer : public ICmeServer
 	using LatencySeries = std::array<Provider::Series<Data::Point>*, magic_enum::enum_count<ILink3::LatencyName>()>;
 	static inline thread_local const LatencySeries* t_latencySeries = nullptr;
 
+	// One of a channel's recovery feeds, joined only while the books need it: CME's own guidance, and a
+	// joined socket nobody reads fills its buffer and drops from then on. Both sides' addresses are
+	// resolved at start; the market-data thread joins one side while it is needed, switches to the
+	// other when the joined side stays silent (a line may not carry one side at all), and starts the
+	// next recovery on the side that last delivered.
+	struct RecoveryFeed
+	{
+		std::string Name;                           // for the log: which feed this is
+		std::string Need;                           // for the log: what it is joined for
+		MdReceiver Receiver;
+		std::string Ips[2];                         // [0] feed A, [1] feed B (empty when not configured)
+		uint16_t Ports[2] = {0, 0};
+		std::string InterfaceIps[2];                // the interface each side is joined on
+		int32_t Side = 0;                           // the side joined now, or to join next
+		std::chrono::steady_clock::time_point QuietSince;   // when the joined side last delivered (or was joined)
+	};
+
 	// One running market-data channel: its venue feeds, the books they build, and the single producer,
 	// single consumer queues handing work to the thread that drives it. A segment publishes on one or
 	// more of these and each gets its own thread, so a quiet channel never holds up a busy one.
@@ -105,18 +123,11 @@ class BasicCmeServer : public ICmeServer
 		int32_t ChannelId = 0;
 		int32_t MarketDataCore = 0;
 		Mdp3::FeedArbitrator<MdReceiver> IncrementalDataReceiver;   // the arbitrated incremental pair (B when configured)
-		// The recovery feed is joined only while a book needs it: CME's own guidance, and a joined
-		// socket nobody reads fills its buffer and drops from then on. Both sides' addresses are
-		// resolved at start; the market-data thread joins one side while books are stale, switches to
-		// the other when the joined side stays silent (a line may not carry one side's snapshots at all),
-		// and starts the next recovery on the side that last delivered.
-		MdReceiver SnapshotDataReceiver;
-		std::string SnapshotIps[2];                 // [0] feed A, [1] feed B (empty when not configured)
-		uint16_t SnapshotPorts[2] = {0, 0};
-		std::string SnapshotInterfaceIps[2];        // the interface each side is joined on
-		int32_t SnapshotSide = 0;                   // the side joined now, or to join next
-		std::chrono::steady_clock::time_point SnapshotQuietSince;   // when the joined side last delivered (or was joined)
+		RecoveryFeed SnapshotFeed;            // the venue's 10-level books, while any is stale
+		RecoveryFeed OrderBookSnapshotFeed;   // every resting order, while an instrument building its book from them awaits its photo
+		bool BuildsFromOrders = false;        // its segment's settings say so: its books are built from its orders once they agree with the venue's
 		Mdp3::BookBuilder Books;
+		Mdp3::OrderBuiltBooks OrderBuiltBooks;   // between the books and the server: the venue's book, or once agreeing the one built from the orders
 
 		// What the admin thread hands over to subscribe: the instrument id, plus the venue's book depth,
 		// which lives in the security definition rather than the catalog header the market-data thread
@@ -262,54 +273,35 @@ public:
 					instrumentRouter->OnRequestNotApplied(orderRequestId);
 			};
 
-			for (size_t channelIndex = 0; channelIndex < marketSegmentAllocation.ChannelIds.size(); ++channelIndex)
+			for (size_t channelIndex = 0; channelIndex < marketSegmentAllocation.Channels.size(); ++channelIndex)
 			{
 				std::unique_ptr<MarketDataChannel> marketDataChannel = std::make_unique<MarketDataChannel>();
-				marketDataChannel->ChannelId = marketSegmentAllocation.ChannelIds[channelIndex];
+				marketDataChannel->ChannelId = marketSegmentAllocation.Channels[channelIndex].ChannelId;
 				marketDataChannel->MarketDataCore = marketSegment->Cores.MarketDataCores[channelIndex];
+				marketDataChannel->BuildsFromOrders = marketSegmentAllocation.Channels[channelIndex].BuildsFromOrders;
 
-				marketDataChannel->Books.OnMarketByPrice = [this](Data::MarketByPrice& marketByPrice, std::span<uint8_t> span)
+				// The books, trades and generic ticks (statuses, price limits) reach the server through the order-built books, which pass the venue's book through until the one built from the orders
+				// agrees with it, and show crossed orders only after an auction or a halt went out; the builder and the queue tracker read the venue's book back from there
+				// (written by this market-data thread, so consistent).
+				marketDataChannel->OrderBuiltBooks.Publish = [this](Data::MarketByPrice& marketByPrice, std::span<uint8_t> span)
 				{
 					_server->OnMarketByPrice(marketByPrice, span);
 				};
-				marketDataChannel->Books.OnTrade = [this](const Data::Trade& trade, std::span<const uint8_t> src)
+				marketDataChannel->OrderBuiltBooks.PublishTrade = [this](const Data::Trade& trade, std::span<const uint8_t> src)
 				{
 					_server->OnTrade(trade, src);
 				};
-				marketDataChannel->Books.OnTradingStatus = [this](const Data::TradingStatusUpdate& tradingStatusUpdate)
+				marketDataChannel->OrderBuiltBooks.PublishGenericTick = [this](const Data::Tick& tick)
 				{
-					_server->OnTradingStatusUpdate(tradingStatusUpdate);
+					_server->OnGenericTick(tick);
 				};
+				marketDataChannel->OrderBuiltBooks.ReadPublishedBook = [this](int32_t instrumentId) -> const Data::MarketByPrice64&
+				{
+					return _server->Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
+				};
+				marketDataChannel->OrderBuiltBooks.Attach(marketDataChannel->Books);
 
-				// The queue tracker reads the authoritative book (written by this market-data thread, so consistent) and publishes into the server-owned order state.
-				marketDataChannel->Books.ReadSide = [this](int32_t instrumentId, bool isBid, Data::Level* levels, int32_t capacity)
-				{
-					const Data::MarketByPrice64& book = _server->Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
-					const Data::SideByPrice64& side = isBid ? book.Bids : book.Asks;
-					int32_t count = 0;
-					Data::SideByPrice64::Enumerator enumerator = side.GetEnumerator();
-					while (count < capacity && enumerator.MoveNext())
-						levels[count++] = enumerator.Current();
-					return count;
-				};
-				marketDataChannel->Books.Queue.ReadLevelQuantity = [this](int32_t instrumentId, bool isBid, int32_t ticks)
-				{
-					const Data::MarketByPrice64& book = _server->Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
-					return isBid ? book.Bids.GetQuantity(ticks) : book.Asks.GetQuantity(ticks);
-				};
-				marketDataChannel->Books.Queue.IsPriceVisible = [this](int32_t instrumentId, bool isBid, int32_t ticks)
-				{
-					// Visible when the side shows fewer than the ten levels the exchange publishes, or the price is at or better than the worst shown level.
-					const Data::MarketByPrice64& book = _server->Context().GetMarketByPrice64(instrumentId).GetReadonlyRef();
-					const Data::SideByPrice64& side = isBid ? book.Bids : book.Asks;
-					if (side.Count() < 10)
-						return true;
-					Data::SideByPrice64::Enumerator enumerator = side.GetEnumerator();
-					int32_t worst = 0;
-					for (int32_t n = 0; n < 10 && enumerator.MoveNext(); ++n)
-						worst = enumerator.Current().Ticks;
-					return isBid ? ticks >= worst : ticks <= worst;
-				};
+				// The queue tracker publishes into the server-owned order state.
 				marketDataChannel->Books.Queue.OnQuantityAhead = [this](uint64_t clientOrderId, int32_t quantityAhead, int32_t quantityBehind)
 				{
 					_server->OnQuantityAhead(clientOrderId, quantityAhead, quantityBehind);
@@ -377,7 +369,18 @@ public:
 			_server->SaveInstrument(allocate, _week);
 			OnAllocateInstrument(allocate);
 		};
-		
+
+		// Every position this server holds that is not flat, loaded before any client can connect, so a workspace always sees what it can trade out.
+		// A position file naming an instrument this week's catalog no longer lists (an expired contract) is reported, not fatal: the rest are loaded first.
+		try
+		{
+			_server->LoadPositions();
+		}
+		catch (const std::exception& error)
+		{
+			std::cout << "CmeServer: positions loaded, but " << error.what() << "\n";
+		}
+
 		_server->Connect();
 
 		
@@ -468,22 +471,13 @@ public:
 					marketDataChannel->IncrementalDataReceiver.B.Join(feedB->Ip, feedB->Port, _cmeServerConfig.MarketDataInterfaceIpB);
 					marketDataChannel->IncrementalDataReceiver.HasB = true;
 				}
-				const Mdp3::MDP3Config* snapshotFeed = channelConfig->Get("S", "A");
-				if (snapshotFeed == nullptr)
+				if (!ResolveRecoveryFeed(marketDataChannel->SnapshotFeed, *channelConfig, "S", "snapshot", "recovering books"))
 					throw std::runtime_error("CmeServer: channel " + std::to_string(marketDataChannel->ChannelId) + " has no snapshot feed");
-				marketDataChannel->SnapshotIps[0] = snapshotFeed->Ip;
-				marketDataChannel->SnapshotPorts[0] = snapshotFeed->Port;
-				marketDataChannel->SnapshotInterfaceIps[0] = _cmeServerConfig.MarketDataInterfaceIp;
-				const Mdp3::MDP3Config* snapshotFeedB = channelConfig->Get("S", "B");
-				if (!_cmeServerConfig.MarketDataInterfaceIpB.empty() && snapshotFeedB != nullptr)
-				{
-					marketDataChannel->SnapshotIps[1] = snapshotFeedB->Ip;
-					marketDataChannel->SnapshotPorts[1] = snapshotFeedB->Port;
-					marketDataChannel->SnapshotInterfaceIps[1] = _cmeServerConfig.MarketDataInterfaceIpB;
-				}
+				if (marketDataChannel->BuildsFromOrders && !ResolveRecoveryFeed(marketDataChannel->OrderBookSnapshotFeed, *channelConfig, "SMBO", "order-book snapshot", "seeding instruments' orders"))
+					throw std::runtime_error("CmeServer: channel " + std::to_string(marketDataChannel->ChannelId) + " is set to build its books from orders but has no order-book snapshot feed");
 
 				std::cout << "CmeServer:   channel " << marketDataChannel->ChannelId << " (" << channelConfig->Label << ") joined " << feed->Id
-				          << " (" << feed->Ip << ":" << feed->Port << ") on core " << marketDataChannel->MarketDataCore << "\n";
+				          << " (" << feed->Ip << ":" << feed->Port << ") on core " << marketDataChannel->MarketDataCore << (marketDataChannel->BuildsFromOrders ? "; books built from orders" : "") << "\n";
 			}
 		}
 
@@ -584,7 +578,8 @@ public:
 			for (std::unique_ptr<MarketDataChannel>& marketDataChannel : marketSegment->MarketDataChannels)
 			{
 				marketDataChannel->IncrementalDataReceiver.Close();
-				marketDataChannel->SnapshotDataReceiver.Close();
+				marketDataChannel->SnapshotFeed.Receiver.Close();
+				marketDataChannel->OrderBookSnapshotFeed.Receiver.Close();
 			}
 		}
 		_server->Dispose();   // stops the seam, then posts every product group's message-efficiency count on the audit link for the next start to carry on from
@@ -704,7 +699,7 @@ private:
 			Data::InstrumentHeader256 instrumentHeader = secDef.InstrumentHeader256;
 			instrumentHeader.Base.CoreGroupId = isServed && secDef.IsCurrencyKnown ? static_cast<uint8_t>(marketSegment->MarketSegmentAllocation.CoreGroupId) : uint8_t(0);
 			unknownCurrencyCount += isServed && !secDef.IsCurrencyKnown ? 1 : 0;   // a currency the library cannot value: catalog only, never priced in dollars
-			if (instrumentHeader.Base.InstrumentType == Data::InstrumentType::Future)
+			if (instrumentHeader.Base.Definition.InstrumentType == Data::InstrumentType::Future)
 				instrumentHeader.AsFuture().IsFrontMonth = false;
 			_server->OnInstrumentHeader(instrumentHeader);
 		}
@@ -736,7 +731,7 @@ private:
 		const std::vector<SecDef::SecDef>& instruments = _secdefFile.Instruments();
 		for (size_t instrumentHeaderId = 0; instrumentHeaderId < instruments.size(); ++instrumentHeaderId)
 		{
-			if (instruments[instrumentHeaderId].InstrumentHeader256.Base.InstrumentType != Data::InstrumentType::Future || !frontMonths.IsFrontMonth(instruments[instrumentHeaderId].SecurityID()))
+			if (instruments[instrumentHeaderId].InstrumentHeader256.Base.Definition.InstrumentType != Data::InstrumentType::Future || !frontMonths.IsFrontMonth(instruments[instrumentHeaderId].SecurityID()))
 				continue;
 			Data::FutureHeader& futureHeader = _server->Context().GetInstrumentHeader(static_cast<int32_t>(instrumentHeaderId)).GetRef().AsFuture();
 			if (!std::atomic_ref<bool>(futureHeader.IsFrontMonth).exchange(true, std::memory_order_release))
@@ -856,7 +851,7 @@ private:
 		};
 
 		// A spread books its fills to its legs — give the router each leg's allocated instrument and price scale (the strategy allocates both legs before the spread, so they resolve here).
-		if (secdef.InstrumentHeader256.Base.InstrumentType == Data::InstrumentType::Spread)
+		if (secdef.InstrumentHeader256.Base.Definition.InstrumentType == Data::InstrumentType::Spread)
 			ConfigureSpreadLegs(*instrumentRouter, secdef);
 
 		// Step 4: The channel it publishes on — one segment spans several, and only the channel carrying this instrument builds its book.
@@ -923,7 +918,7 @@ private:
 			Mdp3::QueueTracker::Command command{};
 			command.Kind = Mdp3::QueueTracker::CommandKind::PreArm;
 			command.IsBid = orderTarget.OrderProfile.Sign() >= 0 ? 1 : 0;
-			command.SecurityID = _server->Context().GetInstrument(instrumentId).Header().ExchangeInstrumentId;
+			command.SecurityID = _server->Context().GetInstrument(instrumentId).Header().Definition.ExchangeInstrumentId;
 			command.InstrumentId = instrumentId;
 			command.Ticks = orderTarget.OrderProfile.Ticks;
 			command.Quantity = std::abs(orderTarget.OrderProfile.Quantity);
@@ -955,7 +950,7 @@ private:
 			command.ExchangeOrderID = orderState.ExchangeOrderId;
 			command.ExchangeTime = static_cast<uint64_t>(orderState.OrderHeader.ExchangeTimestamp.NanosSinceEpoch);
 			command.IsBid = orderState.OrderProfile.Sign() >= 0 ? 1 : 0;
-			command.SecurityID = _server->Context().GetInstrument(instrumentId).Header().ExchangeInstrumentId;
+			command.SecurityID = _server->Context().GetInstrument(instrumentId).Header().Definition.ExchangeInstrumentId;
 			command.InstrumentId = instrumentId;
 			command.Ticks = orderState.OrderProfile.Ticks;
 			command.Quantity = std::abs(orderState.OrderProfile.Quantity - orderState.QuantityFilled);
@@ -1013,7 +1008,10 @@ private:
 				while (marketDataChannel.Subscriptions.TryDequeue(subscription))
 				{
 					const Data::InstrumentHeader& header = _server->Context().GetInstrument(subscription.InstrumentId).Header();
-					marketDataChannel.Books.Subscribe(header.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.DisplayFactor, subscription.MarketDepth, _secdefFile.Instruments()[static_cast<size_t>(header.InstrumentHeaderId)].SecurityGroup);
+					if (marketDataChannel.BuildsFromOrders)
+						marketDataChannel.OrderBuiltBooks.Keep(subscription.InstrumentId);
+					marketDataChannel.Books.Subscribe(header.Definition.ExchangeInstrumentId, subscription.InstrumentId, header.TickSize, header.Definition.DisplayFactor, subscription.MarketDepth, _secdefFile.Instruments()[static_cast<size_t>(header.InstrumentHeaderId)].SecurityGroup,
+					                                  marketDataChannel.BuildsFromOrders ? Mdp3::BookSource::Orders : Mdp3::BookSource::PriceLevels);
 				}
 				Mdp3::QueueTracker::Command command{};
 				while (marketDataChannel.QueueCommands.TryDequeue(command))
@@ -1035,47 +1033,79 @@ private:
 						ILink3::RecordLatency(ILink3::LatencyName::ParseMarketData, parsed);
 				}
 				marketDataChannel.Books.EndBatch();
+				marketDataChannel.OrderBuiltBooks.EndBatch(marketDataChannel.Books);
 
-				// Step 3: The recovery feed serves only recovery: join it when a book goes stale, drain it
-				// until every book is rebuilt, then leave — a joined socket nobody reads fills its buffer
-				// and drops from then on, and the backlog is stale photos anyway.
-				if (marketDataChannel.Books.StaleCount() > 0)
-				{
-					const int32_t side = marketDataChannel.SnapshotSide;
-					if (!marketDataChannel.SnapshotDataReceiver.IsOpen())
-					{
-						marketDataChannel.SnapshotDataReceiver.Join(marketDataChannel.SnapshotIps[side], marketDataChannel.SnapshotPorts[side], marketDataChannel.SnapshotInterfaceIps[side]);
-						marketDataChannel.SnapshotQuietSince = std::chrono::steady_clock::now();
-						std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " joined the snapshot feed " << (side == 0 ? 'A' : 'B') << " (recovering "
-						          << marketDataChannel.Books.StaleCount() << " books).\n";
-					}
-					while (marketDataChannel.Books.StaleCount() > 0)
-					{
-						const ssize_t snapshotBytes = marketDataChannel.SnapshotDataReceiver.Recv(buffer);
-						if (snapshotBytes <= 0)
-							break;
-						marketDataChannel.SnapshotQuietSince = std::chrono::steady_clock::now();
-						const Tools::Timestamp arrived = marketDataChannel.SnapshotDataReceiver.LastNicTimestamp;
-						marketDataChannel.Books.OnSnapshotPacket(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(snapshotBytes)), arrived.NanosSinceEpoch != 0 ? arrived : Tools::Timestamp::UtcNow());
-					}
-
-					// A side that delivers nothing for a while is not carried on this line: try the other side (when configured).
-					const int32_t otherSide = 1 - side;
-					if (marketDataChannel.Books.StaleCount() > 0 && !marketDataChannel.SnapshotIps[otherSide].empty()
-					 && std::chrono::steady_clock::now() - marketDataChannel.SnapshotQuietSince > SnapshotSilenceBeforeSwitch)
-					{
-						marketDataChannel.SnapshotDataReceiver.Close();
-						marketDataChannel.SnapshotSide = otherSide;
-						std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " snapshot feed " << (side == 0 ? 'A' : 'B') << " silent for "
-						          << std::chrono::duration_cast<std::chrono::seconds>(SnapshotSilenceBeforeSwitch).count() << "s; switching to feed " << (otherSide == 0 ? 'A' : 'B') << ".\n";
-					}
-				}
-				else if (marketDataChannel.SnapshotDataReceiver.IsOpen())
-				{
-					marketDataChannel.SnapshotDataReceiver.Close();
-					std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " left the snapshot feed (books recovered).\n";
-				}
+				// Step 3: The recovery feeds serve only recovery: the snapshot feed while a book is stale, the order-book snapshot feed while an instrument awaits its orders.
+				ServeRecoveryFeed(marketDataChannel, marketDataChannel.SnapshotFeed, &Mdp3::BookBuilder::StaleCount, &Mdp3::BookBuilder::OnSnapshotPacket, buffer);
+				if (marketDataChannel.BuildsFromOrders)
+					ServeRecoveryFeed(marketDataChannel, marketDataChannel.OrderBookSnapshotFeed, &Mdp3::BookBuilder::UnseededCount, &Mdp3::BookBuilder::OnOrderBookSnapshotPacket, buffer);
 			});
+		}
+	}
+
+	// Resolve one recovery feed's sides from the channel's configuration: A on the A interface, B on the B interface when both are configured. False when the channel has no such feed.
+	bool ResolveRecoveryFeed(RecoveryFeed& recoveryFeed, const Mdp3::MDP3ChannelConfig& channelConfig, const std::string& feedType, const std::string& name, const std::string& need) const
+	{
+		const Mdp3::MDP3Config* feedA = channelConfig.Get(feedType, "A");
+		if (feedA == nullptr)
+			return false;
+		recoveryFeed.Name = name;
+		recoveryFeed.Need = need;
+		recoveryFeed.Ips[0] = feedA->Ip;
+		recoveryFeed.Ports[0] = feedA->Port;
+		recoveryFeed.InterfaceIps[0] = _cmeServerConfig.MarketDataInterfaceIp;
+		const Mdp3::MDP3Config* feedB = channelConfig.Get(feedType, "B");
+		if (!_cmeServerConfig.MarketDataInterfaceIpB.empty() && feedB != nullptr)
+		{
+			recoveryFeed.Ips[1] = feedB->Ip;
+			recoveryFeed.Ports[1] = feedB->Port;
+			recoveryFeed.InterfaceIps[1] = _cmeServerConfig.MarketDataInterfaceIpB;
+		}
+		return true;
+	}
+
+	// Serve one recovery feed: join it while the books await it (the count is the builder's own), drain it into the builder's consumer for that feed until nothing does, try the other
+	// side when the joined one stays silent, and leave once nothing awaits it — a joined socket nobody reads fills its buffer and drops from then on, and the backlog is stale photos anyway.
+	void ServeRecoveryFeed(MarketDataChannel& marketDataChannel, RecoveryFeed& recoveryFeed, int32_t (Mdp3::BookBuilder::*awaitingCount)() const, void (Mdp3::BookBuilder::*consume)(std::span<const uint8_t>, Tools::Timestamp), std::span<uint8_t> buffer)
+	{
+		// Step 1: Nothing awaits it: leave it if joined.
+		Mdp3::BookBuilder& books = marketDataChannel.Books;
+		if ((books.*awaitingCount)() == 0)
+		{
+			if (recoveryFeed.Receiver.IsOpen())
+			{
+				recoveryFeed.Receiver.Close();
+				std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " left the " << recoveryFeed.Name << " feed (done " << recoveryFeed.Need << ").\n";
+			}
+			return;
+		}
+
+		// Step 2: Join the side due, and drain it while anything awaits it.
+		const int32_t side = recoveryFeed.Side;
+		if (!recoveryFeed.Receiver.IsOpen())
+		{
+			recoveryFeed.Receiver.Join(recoveryFeed.Ips[side], recoveryFeed.Ports[side], recoveryFeed.InterfaceIps[side]);
+			recoveryFeed.QuietSince = std::chrono::steady_clock::now();
+			std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " joined the " << recoveryFeed.Name << " feed " << (side == 0 ? 'A' : 'B') << " (" << recoveryFeed.Need << ": " << (books.*awaitingCount)() << ").\n";
+		}
+		while ((books.*awaitingCount)() > 0)
+		{
+			const ssize_t bytes = recoveryFeed.Receiver.Recv(buffer);
+			if (bytes <= 0)
+				break;
+			recoveryFeed.QuietSince = std::chrono::steady_clock::now();
+			const Tools::Timestamp arrived = recoveryFeed.Receiver.LastNicTimestamp;
+			(books.*consume)(std::span<const uint8_t>(buffer.data(), static_cast<size_t>(bytes)), arrived.NanosSinceEpoch != 0 ? arrived : Tools::Timestamp::UtcNow());
+		}
+
+		// Step 3: A side that delivers nothing for a while is not carried on this line: try the other side (when configured).
+		const int32_t otherSide = 1 - side;
+		if ((books.*awaitingCount)() > 0 && !recoveryFeed.Ips[otherSide].empty() && std::chrono::steady_clock::now() - recoveryFeed.QuietSince > SnapshotSilenceBeforeSwitch)
+		{
+			recoveryFeed.Receiver.Close();
+			recoveryFeed.Side = otherSide;
+			std::cout << "CmeServer: channel " << marketDataChannel.ChannelId << " " << recoveryFeed.Name << " feed " << (side == 0 ? 'A' : 'B') << " silent for "
+			          << std::chrono::duration_cast<std::chrono::seconds>(SnapshotSilenceBeforeSwitch).count() << "s; switching to feed " << (otherSide == 0 ? 'A' : 'B') << ".\n";
 		}
 	}
 
