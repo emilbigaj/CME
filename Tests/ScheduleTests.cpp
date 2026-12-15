@@ -8,6 +8,7 @@
 //
 //   ScheduleTests <Schedule.json> [segment <id> | group <code> | instrument <symbol> <secdef.dat>]
 
+#include "CmeServerConfig.hpp"
 #include "Schedule.hpp"
 #include "SecDefFile.hpp"
 
@@ -243,6 +244,32 @@ int main(int argc, char** argv)
 		Check("68 at Saturday 05:00 CT, the trade-at-cash-open session: live", live(68, "2026-11-07 11:00:00"), true);
 		Check("64 at Monday 16:20 CT, the daily close: dead", live(64, "2026-11-02 22:20:00"), false);
 		Check("next live after 64's Monday close is the 16:45 pre-open", schedule.GetMarketSegment(64)->NextLiveStart(Tools::Timestamp::FromString("2026-11-02 22:20:00")).ToString().substr(0, 19), std::string("2026-11-02 22:45:00"));
+	}
+
+	// Step 4: The next week's first pre-open, which ends what a staged week answers for: an hour before its Sunday 17:00 Chicago open, daylight saving or not.
+	std::cout << "The next week's first pre-open:\n";
+	Check("from Monday 2026-12-14 (CST): Sunday 2026-12-20 16:00 CT", Server::NextCmeWeekPreOpen(Tools::Timestamp::FromString("2026-12-14 15:00:00")).ToString().substr(0, 19), std::string("2026-12-20 22:00:00"));
+	Check("from Sunday 2026-12-13 22:00 CT, after the open: the same", Server::NextCmeWeekPreOpen(Tools::Timestamp::FromString("2026-12-14 04:00:00")).ToString().substr(0, 19), std::string("2026-12-20 22:00:00"));
+	Check("from Wednesday 2027-03-10, the week daylight saving starts: Sunday 2027-03-14 16:00 CDT", Server::NextCmeWeekPreOpen(Tools::Timestamp::FromString("2027-03-10 15:00:00")).ToString().substr(0, 19), std::string("2027-03-14 21:00:00"));
+
+	// Step 5: The week of 2026-12-13, when this is Production's file for it: past a segment's Friday close it stays closed over the weekend, never stale, so no logon is tried
+	// on a closed gateway; a segment whose last span runs into the next week is answered for until that span ends.
+	if (schedule.Environment == "Production" && schedule.Updated.rfind("2026-12-13", 0) == 0)
+	{
+		std::cout << "Where this week's file stops answering:\n";
+		const Tools::Timestamp nextWeekPreOpen = Tools::Timestamp::FromString("2026-12-20 22:00:00");
+		const auto deadAndAnswered = [&](int32_t marketSegmentId, const char* utc)
+		{
+			const Server::MarketSegmentSchedule& marketSegment = *schedule.GetMarketSegment(marketSegmentId);
+			const Tools::Timestamp at = Tools::Timestamp::FromString(utc);
+			return !marketSegment.IsLive(at) && at < marketSegment.StaleFrom(nextWeekPreOpen);
+		};
+		Check("64 at Friday 17:09 CT, after the close: closed, still answered for", deadAndAnswered(64, "2026-12-18 23:09:00"), true);
+		Check("64 at Saturday 12:00 CT: closed, still answered for", deadAndAnswered(64, "2026-12-19 18:00:00"), true);
+		Check("68 at Sunday 15:59 CT: closed, still answered for", deadAndAnswered(68, "2026-12-20 21:59:00"), true);
+		Check("64 runs out at the next week's pre-open, Sunday 16:00 CT", schedule.GetMarketSegment(64)->StaleFrom(nextWeekPreOpen).ToString().substr(0, 19), std::string("2026-12-20 22:00:00"));
+		Check("88 runs out where its Sunday span ends, Monday 09:40 CT", schedule.GetMarketSegment(88)->StaleFrom(nextWeekPreOpen).ToString().substr(0, 19), std::string("2026-12-21 15:40:00"));
+		Check("88 at Sunday 16:30 CT, its own pre-open: live", schedule.GetMarketSegment(88)->IsLive(Tools::Timestamp::FromString("2026-12-20 22:30:00")), true);
 	}
 
 	std::cout << (g_failures == 0 ? "\nALL PASSED\n" : "\n" + std::to_string(g_failures) + " FAILED\n");

@@ -63,6 +63,12 @@ inline Tools::Timestamp CmeWeekOpen(Tools::Timestamp timestamp = Tools::Timestam
 	return Tools::Timestamp::FromChrono(timeZone->to_sys(weekOpen));
 }
 
+// The first pre-open of the CME week after the one `timestamp` falls in: an hour before that week's Sunday 17:00 Chicago open, when CME's earliest groups pre-open.
+inline Tools::Timestamp NextCmeWeekPreOpen(Tools::Timestamp timestamp = Tools::Timestamp::UtcNow())
+{
+	return CmeWeekOpen(CmeWeekOpen(timestamp) + Tools::Duration::FromDays(7) + Tools::Duration::FromHours(12)) - Tools::Duration::FromHours(1);
+}
+
 // The latest turn of CME's business date at or before `timestamp`: 16:05 America/Chicago, a few minutes
 // after the 16:00 close at which CME moves its reference data (the front months among it) to the next
 // business date. Every day has one; the weekend's are harmless repeats.

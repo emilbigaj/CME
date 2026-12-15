@@ -152,8 +152,12 @@ struct MarketSegmentSchedule
 		return false;
 	}
 
-	// The end of the last span: past it the file says nothing, and a new week's file is due.
+	// The end of the last span.
 	Tools::Timestamp Horizon() const { return Live.empty() ? Tools::Timestamp{} : Live.back().ToTime(); }
+
+	// When the staged week stops answering for this segment, given the next week's first pre-open. The file covers its whole week, so past the segment's last span it is
+	// closed until that pre-open (a Friday close is dead over the weekend, never "unknown"); a last span running into the next week ends what the file knows itself.
+	Tools::Timestamp StaleFrom(Tools::Timestamp nextWeekPreOpen) const { return std::max(Horizon(), nextWeekPreOpen); }
 
 	// When the segment next comes live at or after this moment: now if it is live, else the next span's start, else zero when the file's week holds no more.
 	Tools::Timestamp NextLiveStart(Tools::Timestamp at) const

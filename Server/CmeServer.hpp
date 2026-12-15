@@ -165,6 +165,7 @@ class BasicCmeServer : public ICmeServer
 
 		bool SessionWasOpen = false;   // the session's state at the last poll: a drop or a return is reported once, on the change
 		const Server::MarketSegmentSchedule* Schedule = nullptr;   // the segment's week from the staged schedule: when there is a market, and so when a logon is worth making
+		Tools::Timestamp ScheduleStaleFrom;   // when the staged week stops answering for the segment: the next week's first pre-open, or its last span's end if later
 		bool DropAlerted = false;         // the drop was in live hours and alerted, so the return is alerted too
 		bool DeadReported = false;        // the dead gap the segment is in has been printed once
 		bool HoldReported = false;        // the gateway's hold (port closed, identity refused) has been alerted once
@@ -314,12 +315,15 @@ public:
 		}
 
 		// Step 3b: The week's schedule, and each served segment's part of it. A segment the schedule lists no market on cannot be served: nothing would say when its gateway has one.
+		// The staged week is this week's, so it answers for each segment until the next week's first pre-open.
 		_schedule = Server::Schedule::Load(_cmeServerConfig.GetScheduleFilePath());
+		const Tools::Timestamp nextWeekPreOpen = NextCmeWeekPreOpen();
 		for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
 		{
 			marketSegment->Schedule = _schedule.GetMarketSegment(marketSegment->MarketSegmentAllocation.MarketSegmentId);
 			if (marketSegment->Schedule == nullptr || marketSegment->Schedule->Live.empty())
 				throw std::runtime_error("CmeServer: " + _cmeServerConfig.GetScheduleFilePath().string() + " lists no market on segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId) + "; it cannot be served");
+			marketSegment->ScheduleStaleFrom = marketSegment->Schedule->StaleFrom(nextWeekPreOpen);
 		}
 
 		// Step 3c: The gateways this server connects to — its segments and the service gateway — must speak the schema our structs were generated from; CME publishes each gateway's version with its addresses, so a schema roll is refused here, by version, rather than met as rejected messages.
@@ -1140,15 +1144,16 @@ private:
 	// A segment's name and id for messages.
 	static std::string NameOf(const MarketSegment& marketSegment) { return marketSegment.MarketSegmentAllocation.Name + " (segment " + std::to_string(marketSegment.MarketSegmentAllocation.MarketSegmentId) + ")"; }
 
-	// Is there a market on the segment now, by the week's schedule? Past the schedule's horizon the file says nothing: alerted once, and treated as live rather than leaving the segment dark on a stale week.
+	// Is there a market on the segment now, by the week's schedule? Past its last span the segment is closed until the next week's pre-open (no logons over the weekend);
+	// from then the staged week says nothing: alerted once, and treated as live rather than leaving the segment dark on a stale week.
 	bool IsLive(MarketSegment& marketSegment, Tools::Timestamp now)
 	{
 		if (marketSegment.Schedule->IsLive(now))
 			return true;
-		if (now >= marketSegment.Schedule->Horizon())
+		if (now >= marketSegment.ScheduleStaleFrom)
 		{
 			if (!marketSegment.HorizonReported)
-				Alert("CmeServer: " + NameOf(marketSegment) + ": the staged schedule ended at " + Server::ToChicagoText(marketSegment.Schedule->Horizon()) + "; restart to stage the new week; treating the segment as live meanwhile");
+				Alert("CmeServer: " + NameOf(marketSegment) + ": the staged schedule ran out at " + Server::ToChicagoText(marketSegment.ScheduleStaleFrom) + "; restart to stage the new week; treating the segment as live meanwhile");
 			marketSegment.HorizonReported = true;
 			return true;
 		}
