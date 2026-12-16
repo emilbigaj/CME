@@ -51,7 +51,7 @@ add_subdirectory ("Tests" EXCLUDE_FROM_ALL)
 add_subdirectory ("Cert" EXCLUDE_FROM_ALL)
 
 # The test programs that live beside their modules and the HFT library's own leave the default build with the rest.
-set_target_properties(ILink3Tests SchemaTests ToolsTests SocketTests DataTests ExecutionTests ProviderTests Strategy PROPERTIES EXCLUDE_FROM_ALL TRUE)
+set_target_properties(ILink3Tests SchemaTests ToolsTests SocketTests DataTests ExecutionTests ProviderTests PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 # One target per purpose. Offline programs run on files and recordings alone; New Release programs
 # need a live gateway, a feed or the machine's adapters; the certification programs are CME's

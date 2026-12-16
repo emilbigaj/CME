@@ -118,13 +118,12 @@ int main(int argc, char** argv)
 		{
 			std::cout << "CmeServer stopping..." << std::endl;
 			cmeServer->Stop();
+			std::cout << "CmeServer stopped." << std::endl;   // here, not after main's wait: after a signal main never returns, the signal thread ends the process
 		});
 		while (!Tools::Application::IsExiting())
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-		// Why: the exit chain runs on the signal thread; returning before it ends would destroy the server under CmeServer.Stop, and a second caller waits for it.
+		// Why: the exit chain runs on the signal thread; returning before it ends would destroy the server under CmeServer.Stop. After a signal this call never returns.
 		Tools::Application::OnExit();
-
-		std::cout << "CmeServer stopped." << std::endl;
 		return 0;
 	}
 	catch (const std::exception& error)

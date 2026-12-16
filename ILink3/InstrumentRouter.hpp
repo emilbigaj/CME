@@ -520,7 +520,7 @@ private:
 	{
 		Execution::Fill fill{};
 		fill.OrderHeader = header;
-		fill.FillType = aggressor == BooleanFlag::True ? Execution::FillType::Taker : Execution::FillType::Maker;
+		fill.FillType = aggressor == BooleanFlag::True ? Data::FillType::Taker : Data::FillType::Maker;
 		fill.FillId = fillId;
 		fill.Price = price;
 		fill.Quantity = quantity;
