@@ -188,6 +188,7 @@ int main(int argc, char** argv)
 		int32_t instrumentId = -1;
 		if (!client.ClientContext.TryGetInstrumentId(instrumentHeaderId, instrumentId))
 			throw std::runtime_error("the instrument was not allocated");
+		client.GetPosition(instrumentId);   // the position row: GetInstrument is data only
 		std::cout << "Connected as client " << client.ClientId << " on core group " << coreGroupId << "; allocated instrument " << instrumentId << "." << std::endl;
 		StrategySide strategy(client, instrumentId);
 
