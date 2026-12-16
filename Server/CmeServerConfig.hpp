@@ -16,6 +16,7 @@
 #include "Json.hpp"
 #include "Server.hpp"                    // Provider::Server::DefaultServerHeader, Provider::ServerContext
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -332,18 +333,33 @@ struct DownloadedExchangeRates
 	};
 };
 
+// The currencies the week's instruments pay in that need a rate: every one the library names, but USD and US cents, conversions it
+// seeds itself. Currencies only the library names (crypto, the calendar's) have no CME contract, and no rate source quotes them all.
+inline std::vector<Data::Currency> GetExchangeRateCurrencies(const SecDef::SecDefFile& secdef)
+{
+	std::array<bool, 256> isPaid{};   // by the currency's byte: Currency::All (255) is past the library's rate capacity
+	for (const SecDef::SecDef& instrument : secdef.Instruments())
+		if (instrument.IsCurrencyKnown)
+			isPaid[static_cast<size_t>(instrument.InstrumentHeader.Definition.Currency)] = true;
+	std::vector<Data::Currency> currencies;
+	for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
+		if (isPaid[static_cast<size_t>(currency)] && currency != Data::Currency::USD && currency != Data::Currency::USc)
+			currencies.push_back(currency);
+	return currencies;
+}
+
 // Before the hub starts, bring the server's exchange-rate files up to date: download today's dollar rate of every currency the
-// library's Currency names (USD and US cents are conversions it seeds itself), and append each as one ExchangeRate line to
+// week's instruments pay in (GetExchangeRateCurrencies), and append each as one ExchangeRate line to
 // <server>/ExchangeRates/<currency>.exchangerate, whose last line the hub loads. A line is added only when the source has a
 // newer rate than the file's last, so restarts in one day add nothing. A failed download keeps the rates already on file, with
 // a warning; with none on file for some currency the start-up stops, since that currency's contracts could not be allocated.
-inline void StageExchangeRates(const CmeServerConfig& config)
+inline void StageExchangeRates(const CmeServerConfig& config, const SecDef::SecDefFile& secdef)
 {
-	// Step 1: The currencies to fetch, from the library's own enum.
+	// Step 1: The currencies to fetch, those the week's instruments pay in.
+	const std::vector<Data::Currency> exchangeRateCurrencies = GetExchangeRateCurrencies(secdef);
 	std::string currencies;
-	for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
-		if (currency != Data::Currency::USD && currency != Data::Currency::USc)
-			currencies += " " + std::string(magic_enum::enum_name(currency));
+	for (const Data::Currency currency : exchangeRateCurrencies)
+		currencies += " " + std::string(magic_enum::enum_name(currency));
 	const std::filesystem::path ratesDirectoryPath = config.GetServerDirectoryPath() / "ExchangeRates";
 	std::filesystem::create_directories(ratesDirectoryPath);
 
@@ -352,8 +368,8 @@ inline void StageExchangeRates(const CmeServerConfig& config)
 	const std::string command = CmeServerConfig::GetExchangeRatesScriptFilePath().string() + " " + config.GetExchangeRatesFilePath().string() + currencies;
 	if (std::system(command.c_str()) != 0)
 	{
-		for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
-			if (currency != Data::Currency::USD && currency != Data::Currency::USc && !std::filesystem::exists(Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), currency)))
+		for (const Data::Currency currency : exchangeRateCurrencies)
+			if (!std::filesystem::exists(Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), currency)))
 				throw std::runtime_error("CmeServerConfig: '" + command + "' failed and " + std::string(magic_enum::enum_name(currency)) + " has no rate on file");
 		std::cout << "WARNING: the exchange-rate download failed; trading on the rates already on file.\n";
 		return;

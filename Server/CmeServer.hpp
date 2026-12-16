@@ -507,16 +507,20 @@ public:
 				MarketDataChannel* marketDataChannel = marketDataChannelOwner.get();
 				_threads.emplace_back([this, marketDataChannel]()
 				{
-					SetCurrentThreadName("MD_" + std::to_string(marketDataChannel->ChannelId) + "_" + std::to_string(marketDataChannel->MarketDataCore));
-					Tools::LowLatency::PinCurrentThreadToCore(marketDataChannel->MarketDataCore);
+					const std::string threadName = "MD_" + std::to_string(marketDataChannel->ChannelId) + "_" + std::to_string(marketDataChannel->MarketDataCore);
+					SetCurrentThreadName(threadName);
+					if (!Tools::LowLatency::PinCurrentThreadToCore(marketDataChannel->MarketDataCore))
+						AlertNotPinned(threadName, marketDataChannel->MarketDataCore);
 					t_latencySeries = &marketDataChannel->Latency;
 					RunMarketData(*marketDataChannel);
 				});
 			}
 			_threads.emplace_back([this, marketSegment]()
 			{
-				SetCurrentThreadName(marketSegment->MarketSegmentAllocation.Name + "_Exec_" + std::to_string(marketSegment->Cores.ExecutionCore));
-				Tools::LowLatency::PinCurrentThreadToCore(marketSegment->Cores.ExecutionCore);
+				const std::string threadName = marketSegment->MarketSegmentAllocation.Name + "_Exec_" + std::to_string(marketSegment->Cores.ExecutionCore);
+				SetCurrentThreadName(threadName);
+				if (!Tools::LowLatency::PinCurrentThreadToCore(marketSegment->Cores.ExecutionCore))
+					AlertNotPinned(threadName, marketSegment->Cores.ExecutionCore);
 				t_latencySeries = &marketSegment->Latency;
 				RunExecution(*marketSegment);
 			});
@@ -1379,6 +1383,12 @@ private:
 		}
 		std::cout << "CmeServer: segment " << segment.MarketSegmentAllocation.MarketSegmentId << " reconciled with CME — "
 		          << segment.WorkingClientOrderIds.size() << " of our orders working at CME; " << failed << " held here but gone at CME, failed back to their strategies.\n";
+	}
+
+	// A pinned thread the operating system refused its core or real-time priority runs on, slower and unnoticed, since the library only prints it: one alert says so.
+	void AlertNotPinned(const std::string& threadName, int32_t core)
+	{
+		Alert("CmeServer: thread " + threadName + " could not be pinned to core " + std::to_string(core) + " at real-time priority (the line above says which); its latency is unprotected");
 	}
 
 	// Raise one message on the alert wiring (the alert manager reads the exception in flight, so it is raised from its own catch).

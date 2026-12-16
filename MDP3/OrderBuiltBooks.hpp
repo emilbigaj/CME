@@ -280,7 +280,7 @@ public:
 		for (const int32_t instrumentId : _dirty)
 		{
 			Book& book = *_books[static_cast<size_t>(instrumentId)];
-			if (book.ShowsOrders && book.EventOpen && IsCrossed(book.OrderBook) && !InAuctionOrHalt(book))
+			if (book.ShowsOrders && book.EventOpen && book.OrderBook.IsCrossed() && !InAuctionOrHalt(book))
 			{
 				_dirty[carried++] = instrumentId;
 				continue;
@@ -307,7 +307,7 @@ public:
 	static std::optional<int32_t> PreOpenMergePrice(const Book& book)
 	{
 		// Step 1: Crossed or locked orders, and a venue book with both sides.
-		if (!IsCrossed(book.OrderBook) || book.VenueBook.Bids.Count == 0 || book.VenueBook.Asks.Count == 0)
+		if (!book.OrderBook.IsCrossed() || book.VenueBook.Bids.Count == 0 || book.VenueBook.Asks.Count == 0)
 			return std::nullopt;
 
 		// Step 2: The price the merge would be at.
@@ -321,9 +321,6 @@ public:
 		const bool merged = mergedBid.Ticks == venueBid.Ticks && mergedBid.Quantity == venueBid.Quantity && mergedAsk.Ticks == venueAsk.Ticks && mergedAsk.Quantity == venueAsk.Quantity;
 		return merged ? std::optional<int32_t>(mergeTicks) : std::nullopt;
 	}
-
-	// Whether a book's best bid meets or passes its best ask.
-	static bool IsCrossed(const Data::MarketByPrice64& book) { return !book.Bids.IsEmpty() && !book.Asks.IsEmpty() && book.Bids.BestTicks() >= book.Asks.BestTicks(); }
 
 	// Whether the server was last told the instrument is in an auction (the library's auction states: pre-open, its no-cancel window, a new price indication, a cross) or a halt, where orders rest crossed.
 	static bool InAuctionOrHalt(const Book& book) { return Data::TradingStatuses::IsAuction(book.TradingStatus) || book.TradingStatus == Data::TradingStatus::Halted; }

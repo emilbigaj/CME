@@ -50,7 +50,6 @@ int main(int argc, char** argv)
 		// Step 2: Settings — the environment's own file, then everything it stages beside it.
 		Server::CmeServerConfig config = Server::CmeServerConfig::Load(*environment);
 		std::cout << "CmeServer settings: " << config.ToString() << "\n";
-		Server::StageExchangeRates(config);
 		Server::MarketSegmentAllocations marketSegmentAllocations = Server::MarketSegmentAllocations::Load(config.GetMarketSegmentAllocationsFilePath());
 		ILink3::ILink3Config ilink3Config = ILink3::ILink3Config::Load(config.GetILink3ConfigFilePath(), config.GetMsgwConfigFilePath());
 		const SecDef::Products products = SecDef::Products::Load(config.GetProductsFilePath());
@@ -58,6 +57,7 @@ int main(int argc, char** argv)
 			std::cout << "CmeServer: no product summary at " << config.GetProductsFilePath().string() << " — every future is unpriced and the server will refuse to trade it; stage the week with Scripts/fetch-config.sh.\n";
 		SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(config.GetSecDefFilePath(), products);
 		std::cout << "CmeServer: " << secdef.FutureCount() << " futures, " << secdef.SpreadCount() << " spreads; " << secdef.UnpricedFutureCount() << " futures unpriced (point value unresolved: listed, never tradeable).\n";
+		Server::StageExchangeRates(config, secdef);
 		Mdp3::MDP3Configs channels = Mdp3::MDP3Configs::Load(config.GetMDP3ConfigFilePath());
 
 		// The environment is named twice — once here, once in the credentials it points at — and trading
@@ -68,11 +68,9 @@ int main(int argc, char** argv)
 
 		// Step 3: The shared-memory hub the strategies connect to. It is built here, before the server
 		// that drives it, so the alert wiring can attach to its context without depending on the server.
-		// Before it posts its header, the server's CalendarPublisher must be running when the settings
-		// require one, so strategies never trade without their calendar.
+		// The server checks its CalendarPublisher runs before posting its header when the settings require one.
 		const Provider::ServerHeader serverHeader = Server::MakeServerHeader(config, marketSegmentAllocations, secdef);
-		if (config.IsCalendarRequired)
-			Provider::ServerContext::ThrowIfCalendarNotRunning(serverHeader.ServerName.ToString());
+		Provider::Server::IsCalendarRequired = config.IsCalendarRequired;
 		std::unique_ptr<Provider::Server> server = std::make_unique<Provider::Server>(serverHeader);
 		Provider::AlertManager alertManager(server->Context());
 
@@ -114,7 +112,7 @@ int main(int argc, char** argv)
 		std::cout << "CmeServer running (" << config.ILink3Transport << " transport). Ctrl+C stops." << std::endl;
 
 		// Step 7: Stop cleanly when Tools::Application catches Ctrl+C (it installs the handlers), then park the main thread until it does. Priority 1, ahead of the
-		// library's own exit actions (all 0, in no set order): the trading threads are joined and the orders pulled before the client rings are disposed, and the
+		// library's own exit actions (all 0, run in the order added): the trading threads are joined and the orders pulled before the client rings are disposed, and the
 		// message-efficiency counts are posted before the audit link closes.
 		Tools::Application::AddExitAction("CmeServer.Stop", 1, [&cmeServer]()
 		{
@@ -123,6 +121,8 @@ int main(int argc, char** argv)
 		});
 		while (!Tools::Application::IsExiting())
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		// Why: the exit chain runs on the signal thread; returning before it ends would destroy the server under CmeServer.Stop, and a second caller waits for it.
+		Tools::Application::OnExit();
 
 		std::cout << "CmeServer stopped." << std::endl;
 		return 0;

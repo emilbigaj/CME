@@ -12,7 +12,7 @@
 #include "Json.hpp"
 #include "MsgwConfig.hpp"      // Tools::Json (reads/writes these structs as text)
 #include "String.hpp"    // Tools::StringN (fixed-width text fields)
-#include "Context.hpp"   // Provider::Context::RootDirectoryPath (the machine's durable root)
+#include "Context.hpp"   // Provider::Context::DirectoriesRoot (the machine's durable root)
 
 #include <magic_enum.hpp>   // environment enum -> directory name
 
@@ -37,7 +37,7 @@ enum class Environment : uint8_t
 // itself under the machine's single durable root. Derived here so no caller spells out either.
 inline std::filesystem::path GetCmeDirectoryPath()
 {
-	return Provider::Context::RootDirectoryPath / "CME";
+	return Provider::Context::DirectoriesRoot / "CME";
 }
 
 // One directory per environment, named by the enum through magic_enum so there is no table to keep in sync.

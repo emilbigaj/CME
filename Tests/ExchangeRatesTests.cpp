@@ -1,6 +1,6 @@
 // The start-up exchange-rate step, live against the download source, into one environment's server
 // directory (default New Release, which runs no server alongside production's): every currency the
-// library names gets a rate file whose last line parses as the library's ExchangeRate with a rate
+// week's instruments pay in gets a rate file whose last line parses as the library's ExchangeRate with a rate
 // above zero, and a second run the same day adds no line. Then the secdef's currencies as the header
 // builder stamps them: NIY in yen, NKD in dollars, a sterling and a Swiss franc contract in their own currencies.
 //
@@ -45,15 +45,16 @@ int main(int argc, char** argv)
 	const ILink3::Environment environment = magic_enum::enum_cast<ILink3::Environment>(argc > 1 ? argv[1] : "NewRelease").value();
 	const Server::CmeServerConfig config = Server::CmeServerConfig::Load(environment);
 
-	// Step 1: Two runs of the start-up step; the second must find nothing newer.
-	Server::StageExchangeRates(config);
+	// Step 1: Two runs of the start-up step over the week's instruments; the second must find nothing newer.
+	const SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argc > 2 ? argv[2] : config.GetSecDefFilePath());
+	Server::StageExchangeRates(config, secdef);
 	std::map<Data::Currency, size_t> linesAfterFirst;
-	for (const Data::Currency currency : magic_enum::enum_values<Data::Currency>())
-		if (currency != Data::Currency::USD && currency != Data::Currency::USc)
-			linesAfterFirst[currency] = LineCount(Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), currency));
-	Server::StageExchangeRates(config);
+	for (const Data::Currency currency : Server::GetExchangeRateCurrencies(secdef))
+		linesAfterFirst[currency] = LineCount(Provider::Context::GetExchangeRateFilePath(config.GetServerDirectoryPath(), currency));
+	Check(std::to_string(linesAfterFirst.size()) + " currencies the instruments pay in, none of them the library's crypto or calendar-only ones", !linesAfterFirst.empty() && !linesAfterFirst.contains(Data::Currency::USDT) && !linesAfterFirst.contains(Data::Currency::All));
+	Server::StageExchangeRates(config, secdef);
 
-	// Step 2: Every named currency on file, its last line the library's own, its rate positive, and no second line today.
+	// Step 2: Every paid currency on file, its last line the library's own, its rate positive, and no second line today.
 	std::cout << "\nRate files under " << (config.GetServerDirectoryPath() / "ExchangeRates").string() << ":\n";
 	for (const auto& [currency, lines] : linesAfterFirst)
 	{
@@ -65,10 +66,9 @@ int main(int argc, char** argv)
 	}
 
 	// Step 3: The secdef's currencies as the header builder stamps them.
-	const SecDef::SecDefFile secdef = SecDef::SecDefFile::Load(argc > 2 ? argv[2] : config.GetSecDefFilePath());
 	std::cout << "\nCurrencies stamped from the security definitions:\n";
 	const auto currencyOf = [&secdef](const std::string& symbol) { const SecDef::SecDef* instrument = secdef.GetBySymbol(symbol); return instrument; };
-	for (const auto& [symbol, expected, known] : {std::tuple{std::string("NIYZ6"), Data::Currency::JPY, true}, std::tuple{std::string("NKDZ6"), Data::Currency::USD, true}, std::tuple{std::string("RPZ6"), Data::Currency::GBP, true}, std::tuple{std::string("RFZ6"), Data::Currency::CHF, true}})
+	for (const auto& [symbol, expected, known] : {std::tuple{std::string("NIYH7"), Data::Currency::JPY, true}, std::tuple{std::string("NKDH7"), Data::Currency::USD, true}, std::tuple{std::string("RPH7"), Data::Currency::GBP, true}, std::tuple{std::string("RFH7"), Data::Currency::CHF, true}})
 	{
 		const SecDef::SecDef* instrument = currencyOf(symbol);
 		Check(symbol + " " + (instrument ? instrument->Currency : std::string("missing")) + (known ? "" : " is marked unknown"), instrument != nullptr && instrument->InstrumentHeader.Definition.Currency == expected && instrument->IsCurrencyKnown == known);
