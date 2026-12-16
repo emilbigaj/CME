@@ -164,12 +164,11 @@ class BasicCmeServer : public ICmeServer
 		LatencySeries Latency{};      // its execution thread's latency series: the order path's
 
 		bool SessionWasOpen = false;   // the session's state at the last poll: a drop or a return is reported once, on the change
-		const Server::MarketSegmentSchedule* Schedule = nullptr;   // the segment's week from the staged schedule: when there is a market, and so when a logon is worth making
-		Tools::Timestamp ScheduleStaleFrom;   // when the staged week stops answering for the segment: the next week's first pre-open, or its last span's end if later
+		std::atomic<std::shared_ptr<const Server::MarketSegmentSchedule>> Schedule;   // the segment's hours as filed: when there is a market, and so when a logon is worth making; swapped whole by the hourly reread, read by the execution thread
 		bool DropAlerted = false;         // the drop was in live hours and alerted, so the return is alerted too
 		bool DeadReported = false;        // the dead gap the segment is in has been printed once
 		bool HoldReported = false;        // the gateway's hold (port closed, identity refused) has been alerted once
-		bool HorizonReported = false;     // the schedule running out has been alerted once
+		Tools::Timestamp StaleReportedFrom;   // the schedule's running out alerted, for the hours that ran out then: a reread that reaches further alerts afresh when it too runs out
 		Tools::Timestamp ReconcileDueAt;  // when this binding's working-order status request goes out (zero: none due); after a fresh registration it waits for CME to spread it across its gateways
 		uint32_t ReconcileRefusals = 0;   // refusals for an unknown party id this binding: the first is the registration still spreading, the second has it registered afresh, the third is raised
 
@@ -227,7 +226,6 @@ class BasicCmeServer : public ICmeServer
 	ILink3::PartyRegistrationStore _partyRegistrationStore;   // the week's registration on disk, so a restart needs no service gateway
 	std::mutex _registrationLock;                   // the segments' threads all come back after the same reset; one of them registers
 	ILink3::CmeLogger* _serviceGatewayLogger = nullptr;   // the service gateway's log, made once: the manager refuses a second logger for one directory
-	Server::Schedule _schedule;                     // the week's trading schedule, staged with the other weekly files
 	Tools::Timestamp _week = CmeWeekOpen();
 	Tools::Timestamp _frontMonthsPulledFor;         // the business-date turn the staged front months are for; the refresher pulls once per turn
 
@@ -314,16 +312,12 @@ public:
 			_marketSegments.push_back(std::move(marketSegment));
 		}
 
-		// Step 3b: The week's schedule, and each served segment's part of it. A segment the schedule lists no market on cannot be served: nothing would say when its gateway has one.
-		// The staged week is this week's, so it answers for each segment until the next week's first pre-open.
-		_schedule = Server::Schedule::Load(_cmeServerConfig.GetScheduleFilePath());
-		const Tools::Timestamp nextWeekPreOpen = NextCmeWeekPreOpen();
+		// Step 3b: Each served segment's hours, as CalendarDownloader filed them. A segment with none cannot be served: nothing would say when its gateway has a market.
+		const Tools::Timestamp now = Tools::Timestamp::UtcNow();
 		for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
 		{
-			marketSegment->Schedule = _schedule.GetMarketSegment(marketSegment->MarketSegmentAllocation.MarketSegmentId);
-			if (marketSegment->Schedule == nullptr || marketSegment->Schedule->Live.empty())
-				throw std::runtime_error("CmeServer: " + _cmeServerConfig.GetScheduleFilePath().string() + " lists no market on segment " + std::to_string(marketSegment->MarketSegmentAllocation.MarketSegmentId) + "; it cannot be served");
-			marketSegment->ScheduleStaleFrom = marketSegment->Schedule->StaleFrom(nextWeekPreOpen);
+			marketSegment->Schedule.store(std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.SessionEventDirectoryPath, marketSegment->MarketSegmentAllocation.MarketSegmentId, now)));
+			std::cout << "CmeServer: " << NameOf(*marketSegment) << " hours filed to " << Server::ToChicagoText(marketSegment->Schedule.load()->Horizon) << ".\n";
 		}
 
 		// Step 3c: The gateways this server connects to — its segments and the service gateway — must speak the schema our structs were generated from; CME publishes each gateway's version with its addresses, so a schema roll is refused here, by version, rather than met as rejected messages.
@@ -497,6 +491,10 @@ public:
 		_threads.push_back(Tools::LowLatency::StartBackgroundThread("FrontMonths", [this]()
 		{
 			RunFrontMonths();
+		}));
+		_threads.push_back(Tools::LowLatency::StartBackgroundThread("Schedule", [this]()
+		{
+			RunSchedule();
 		}));
 
 		// Step 5: Per segment, the two pinned owners: market data and execution.
@@ -794,6 +792,28 @@ private:
 		}
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 			throw std::runtime_error("CmeServer: the front-month download failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + "); the flags stay as they are, retried in " + std::to_string(FrontMonthsRetrySeconds / 60) + " minutes");
+	}
+
+	// The segments' hours, reread hourly on their own background thread: CME posts the new week on Sunday mornings and may change hours mid-week. A segment whose reread fails keeps the hours it has, alerted.
+	void RunSchedule()
+	{
+		Tools::Timestamp rereadAt = Tools::Timestamp::UtcNow() + Tools::Duration::FromHours(1);
+		while (_isRunning.load(std::memory_order_relaxed))
+		{
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			const Tools::Timestamp now = Tools::Timestamp::UtcNow();
+			if (now < rereadAt)
+				continue;
+			rereadAt = now + Tools::Duration::FromHours(1);
+			for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
+				TryCatch([&]()
+				{
+					std::shared_ptr<const Server::MarketSegmentSchedule> schedule = std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.SessionEventDirectoryPath, marketSegment->MarketSegmentAllocation.MarketSegmentId, now));
+					if (schedule->Horizon != marketSegment->Schedule.load()->Horizon)
+						std::cout << "CmeServer: " << NameOf(*marketSegment) << " hours now filed to " << Server::ToChicagoText(schedule->Horizon) << ".\n";
+					marketSegment->Schedule.store(std::move(schedule));
+				});
+		}
 	}
 
 	// The router for an instrument id, or null when nothing is allocated there — including an id out of
@@ -1144,17 +1164,18 @@ private:
 	// A segment's name and id for messages.
 	static std::string NameOf(const MarketSegment& marketSegment) { return marketSegment.MarketSegmentAllocation.Name + " (segment " + std::to_string(marketSegment.MarketSegmentAllocation.MarketSegmentId) + ")"; }
 
-	// Is there a market on the segment now, by the week's schedule? Past its last span the segment is closed until the next week's pre-open (no logons over the weekend);
-	// from then the staged week says nothing: alerted once, and treated as live rather than leaving the segment dark on a stale week.
+	// Is there a market on the segment now, by its filed hours? Past its last event the segment is closed until the next week's pre-open (no logons over the weekend);
+	// from then the files say nothing: alerted once, and treated as live rather than leaving the segment dark while CalendarDownloader is behind.
 	bool IsLive(MarketSegment& marketSegment, Tools::Timestamp now)
 	{
-		if (marketSegment.Schedule->IsLive(now))
+		const std::shared_ptr<const Server::MarketSegmentSchedule> schedule = marketSegment.Schedule.load();
+		if (schedule->IsLive(now))
 			return true;
-		if (now >= marketSegment.ScheduleStaleFrom)
+		if (now >= schedule->StaleFrom)
 		{
-			if (!marketSegment.HorizonReported)
-				Alert("CmeServer: " + NameOf(marketSegment) + ": the staged schedule ran out at " + Server::ToChicagoText(marketSegment.ScheduleStaleFrom) + "; restart to stage the new week; treating the segment as live meanwhile");
-			marketSegment.HorizonReported = true;
+			if (marketSegment.StaleReportedFrom != schedule->StaleFrom)
+				Alert("CmeServer: " + NameOf(marketSegment) + ": its filed hours ran out at " + Server::ToChicagoText(schedule->StaleFrom) + "; is CalendarDownloader filing " + _cmeServerConfig.SessionEventDirectoryPath + "? Treating the segment as live meanwhile");
+			marketSegment.StaleReportedFrom = schedule->StaleFrom;
 			return true;
 		}
 		return false;
@@ -1173,8 +1194,8 @@ private:
 			return;
 		}
 		marketSegment.DropAlerted = false;
-		const Tools::Timestamp nextLive = marketSegment.Schedule->NextLiveStart(now);
-		std::cout << "CmeServer: " << NameOf(marketSegment) << " session ended with its market; the next market opens " << (nextLive.NanosSinceEpoch != 0 ? Server::ToChicagoText(nextLive) : std::string("with the next week's schedule")) << ".\n";
+		const Tools::Timestamp nextLive = marketSegment.Schedule.load()->NextLiveStart(now);
+		std::cout << "CmeServer: " << NameOf(marketSegment) << " session ended with its market; the next market opens " << (nextLive.NanosSinceEpoch != 0 ? Server::ToChicagoText(nextLive) : std::string("when the next week is filed")) << ".\n";
 	}
 
 	// One pass for a segment without a session: no attempt in the schedule's dead time or on the gateway's hold (each reported once); otherwise the gateway's own paced attempt, and on a binding the registration a reset may require, then the working-order reconcile. True when the session is open at the end.
@@ -1185,8 +1206,8 @@ private:
 		{
 			if (!marketSegment.DeadReported)
 			{
-				const Tools::Timestamp nextLive = marketSegment.Schedule->NextLiveStart(now);
-				std::cout << "CmeServer: " << NameOf(marketSegment) << " has no market until " << (nextLive.NanosSinceEpoch != 0 ? Server::ToChicagoText(nextLive) : std::string("the next week's schedule")) << "; no logon until then.\n";
+				const Tools::Timestamp nextLive = marketSegment.Schedule.load()->NextLiveStart(now);
+				std::cout << "CmeServer: " << NameOf(marketSegment) << " has no market until " << (nextLive.NanosSinceEpoch != 0 ? Server::ToChicagoText(nextLive) : std::string("the next week is filed")) << "; no logon until then.\n";
 			}
 			marketSegment.DeadReported = true;
 			return false;

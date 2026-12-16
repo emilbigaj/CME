@@ -68,7 +68,12 @@ int main(int argc, char** argv)
 
 		// Step 3: The shared-memory hub the strategies connect to. It is built here, before the server
 		// that drives it, so the alert wiring can attach to its context without depending on the server.
-		std::unique_ptr<Provider::Server> server = std::make_unique<Provider::Server>(Server::MakeServerHeader(config, marketSegmentAllocations, secdef));
+		// Before it posts its header, the server's CalendarPublisher must be running when the settings
+		// require one, so strategies never trade without their calendar.
+		const Provider::ServerHeader serverHeader = Server::MakeServerHeader(config, marketSegmentAllocations, secdef);
+		if (config.IsCalendarRequired)
+			Provider::ServerContext::ThrowIfCalendarNotRunning(serverHeader.ServerName.ToString());
+		std::unique_ptr<Provider::Server> server = std::make_unique<Provider::Server>(serverHeader);
 		Provider::AlertManager alertManager(server->Context());
 
 		// Step 4: The trading server, stamped for the transport the settings chose — it takes the hub,

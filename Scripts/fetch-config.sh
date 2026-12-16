@@ -4,8 +4,6 @@
 #                 after settlement — a stale file misprices band-anchored orders)
 #   config.xml  : the market-data channel map (multicast groups and ports; changes rarely),
 #                 flattened into the MDP3.json the server actually reads
-#   TradingSessionList.dat : the week's market states per security group (published Sundays),
-#                 flattened into the Schedule.json the server actually reads
 #   MSGW_Config.xml : every market segment's gateway addresses and schema version (published daily
 #                 on CME's SFTP site), flattened into the MSGW.json the order sessions take their
 #                 addresses from
@@ -38,9 +36,9 @@ environment="${1:-NewRelease}"
 # shared between New Release and Cert (CME publishes it once, under NRCert; the Cert folder
 # carries only the channel map), so Cert takes its secdef from NRCert too.
 case "$environment" in
-	NewRelease) ftpEnv="NRCert";     secdefFtpEnv="NRCert";     scheduleFtpEnv="NRCert";     msgwEnv="NRCert" ;;
-	Cert)       ftpEnv="Cert";       secdefFtpEnv="NRCert";     scheduleFtpEnv="Production"; msgwEnv="Cert" ;;   # CME serves one schedule for Production and Certification
-	Production) ftpEnv="Production"; secdefFtpEnv="Production"; scheduleFtpEnv="Production"; msgwEnv="Production" ;;
+	NewRelease) ftpEnv="NRCert";     secdefFtpEnv="NRCert";     msgwEnv="NRCert" ;;
+	Cert)       ftpEnv="Cert";       secdefFtpEnv="NRCert";     msgwEnv="Cert" ;;
+	Production) ftpEnv="Production"; secdefFtpEnv="Production"; msgwEnv="Production" ;;
 	*) echo "usage: fetch-config.sh [NewRelease|Cert|Production]"; exit 2 ;;
 esac
 # Step 2: The week's own directory under the environment's config, unless the caller named one.
@@ -117,19 +115,7 @@ if fetchIfNewer "ftp://ftp.cmegroup.com/SBEFix/$ftpEnv/Configuration/config.xml"
 	echo "  updated: config.xml (sha256 $(sha256sum "$configDir/config.xml" | cut -c1-12)...)"
 fi
 
-# Step 5: the trading session schedule — CME's week-ahead market states per security group, published
-# on Sundays. Flattened into Schedule.json the same way: the server reads the JSON, never the .dat.
-echo "Checking trading session schedule ($scheduleFtpEnv)..."
-if fetchIfNewer "ftp://ftp.cmegroup.com/SBEFix/$scheduleFtpEnv/TradingSessionList.dat" "$configDir/TradingSessionList.dat" "$scratch/TradingSessionList.dat" "sftp://sftpng.cmegroup.com/SBEFix/$scheduleFtpEnv/TradingSessionList.dat"; then
-	groups=$(grep -c $'^35=BJ\x01' "$scratch/TradingSessionList.dat" || true)
-	[[ "$groups" -gt 100 ]] || { echo "ERROR: TradingSessionList.dat looks wrong ($groups schedule lines)"; exit 1; }
-	"$(dirname "$0")/schedule-config.py" "$scratch/TradingSessionList.dat" "$scratch/Schedule.json" "$scheduleFtpEnv"
-	mv "$scratch/TradingSessionList.dat" "$configDir/TradingSessionList.dat"
-	mv "$scratch/Schedule.json" "$configDir/Schedule.json"
-	echo "  updated: TradingSessionList.dat (sha256 $(sha256sum "$configDir/TradingSessionList.dat" | cut -c1-12)...)"
-fi
-
-# Step 6: the gateway configuration — every market segment's primary and backup addresses and the
+# Step 5: the gateway configuration — every market segment's primary and backup addresses and the
 # schema version each speaks, published daily on CME's SFTP site under its public configuration
 # account. Flattened into MSGW.json: the order sessions take their addresses from it, never from the
 # settings file. The SFTP site honours no time condition, so the file is fetched whole (16 KB) and compared.
@@ -150,7 +136,7 @@ else
 	echo "  updated: MSGW_Config.xml (sha256 $(sha256sum "$configDir/MSGW_Config.xml" | cut -c1-12)...)"
 fi
 
-# Step 7: the front months — which future of each product CME's Messaging Efficiency Program scores at
+# Step 6: the front months — which future of each product CME's Messaging Efficiency Program scores at
 # full weight. From the Reference Data API, whose designations turn over with CME's business date at
 # 16:00 Chicago, into the environment's Config root (not the week's directory: a roll moves them
 # mid-week, and a daily run after 16:00 keeps them current). An environment without API credentials
@@ -158,7 +144,7 @@ fi
 echo "Fetching front months ($environment)..."
 "$(dirname "$0")/reference-data.py" "$environment" "/mnt/S/CME/$environment/Config/FrontMonths.json"
 
-# Step 8: the week's product summary — one row per futures product in the week's security definitions, joined with the
+# Step 7: the week's product summary — one row per futures product in the week's security definitions, joined with the
 # Reference Data API: identity, segment, channel, our core group, currency, contract size, tick, and a point value settled
 # only where two of CME's sources agree. Into the week's directory beside the secdef it was built from.
 echo "Writing product summary ($environment)..."

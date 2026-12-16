@@ -139,7 +139,7 @@ target_link_libraries(MsgwStatus PRIVATE ServerLib)
 add_executable(FeedArbitratorTests "FeedArbitratorTests.cpp")
 target_link_libraries(FeedArbitratorTests PRIVATE Mdp3Lib)
 
-# The week's trading schedule as staged: every segment's live spans and dead gaps in Chicago time, or one segment's, group's or instrument's states; and checks that the file's per-segment spans are the union of its groups' states.
+# The market segments' hours as the logon gate reads them from CalendarDownloader's session files: the reader checked on files it writes in the C# format, and with a folder every segment's hours and the known weeks' moments.
 add_executable(ScheduleTests "ScheduleTests.cpp")
 target_link_libraries(ScheduleTests PRIVATE ServerLib)
 

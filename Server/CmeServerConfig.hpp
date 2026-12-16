@@ -93,6 +93,10 @@ struct CmeServerConfig
 	std::string ILink3Transport = "Kernel";
 	// Market-data receive path: "Kernel" (ordinary multicast sockets) or "EfVi" (Solarflare kernel bypass, for production).
 	std::string MarketDataTransport = "Kernel";
+	// Where C#'s CalendarDownloader files CME's session events (Z:\SessionEvent\CME on Windows); every environment reads the one folder, Production's hours.
+	std::string SessionEventDirectoryPath = "/mnt/Z/SessionEvent/CME";
+	// Refuse to start unless the server's CalendarPublisher is running, so strategies always have their calendar.
+	bool IsCalendarRequired = true;
 
 	// ---- the environment's staged files (fetch-config.sh writes them; the server only reads them) ----
 
@@ -134,12 +138,6 @@ struct CmeServerConfig
 	std::filesystem::path GetMDP3ConfigFilePath() const
 	{
 		return GetWeeklyDirectoryPath() / "MDP3.json";
-	}
-
-	// The week's trading schedule: every security group's market states, and when each market segment is live.
-	std::filesystem::path GetScheduleFilePath() const
-	{
-		return GetWeeklyDirectoryPath() / "Schedule.json";
 	}
 
 	// CME's gateway configuration: every market segment's gateway addresses and schema version.
@@ -192,7 +190,7 @@ struct CmeServerConfig
 
 		// A missing staged file is the usual start-up failure; name the exact path here rather than
 		// let it surface later as whichever loader happened to open it first.
-		for (const std::filesystem::path& filePath : {GetILink3ConfigFilePath(), GetSecDefFilePath(), GetMDP3ConfigFilePath(), GetScheduleFilePath(), GetMsgwConfigFilePath(), GetMarketSegmentAllocationsFilePath()})
+		for (const std::filesystem::path& filePath : {GetILink3ConfigFilePath(), GetSecDefFilePath(), GetMDP3ConfigFilePath(), GetMsgwConfigFilePath(), GetMarketSegmentAllocationsFilePath()})
 			if (!std::filesystem::exists(filePath))
 				throw std::runtime_error("CmeServerConfig: " + filePath.string() + " is missing; run Scripts/fetch-config.sh " + std::string(magic_enum::enum_name(Environment)));
 	}
@@ -215,11 +213,11 @@ struct CmeServerConfig
 		return "Scripts/exchange-rates.py";
 	}
 
-	// Are this week's downloaded files already staged? All four are written by the same run, so any
+	// Are this week's downloaded files already staged? All three are written by the same run, so any
 	// missing means the week has not been fetched (or was fetched before that file joined the run).
 	bool IsWeekStaged() const
 	{
-		return std::filesystem::exists(GetSecDefFilePath()) && std::filesystem::exists(GetMDP3ConfigFilePath()) && std::filesystem::exists(GetScheduleFilePath()) && std::filesystem::exists(GetMsgwConfigFilePath());
+		return std::filesystem::exists(GetSecDefFilePath()) && std::filesystem::exists(GetMDP3ConfigFilePath()) && std::filesystem::exists(GetMsgwConfigFilePath());
 	}
 
 	// Read an environment's settings file, check it, and return the config; throws on a bad file.
@@ -260,7 +258,9 @@ struct CmeServerConfig
 			"MarketDataInterfaceIp", &T::MarketDataInterfaceIp,
 			"MarketDataInterfaceIpB", &T::MarketDataInterfaceIpB,
 			"ILink3Transport", &T::ILink3Transport,
-			"MarketDataTransport", &T::MarketDataTransport);
+			"MarketDataTransport", &T::MarketDataTransport,
+			"SessionEventDirectoryPath", &T::SessionEventDirectoryPath,
+			"IsCalendarRequired", &T::IsCalendarRequired);
 	};
 };
 
