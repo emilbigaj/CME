@@ -94,8 +94,8 @@ struct CmeServerConfig
 	std::string ILink3Transport = "Kernel";
 	// Market-data receive path: "Kernel" (ordinary multicast sockets) or "EfVi" (Solarflare kernel bypass, for production).
 	std::string MarketDataTransport = "Kernel";
-	// Where C#'s CalendarDownloader files CME's session events (Z:\SessionEvent\CME on Windows); every environment reads the one folder, Production's hours.
-	std::string SessionEventDirectoryPath = "/mnt/Z/SessionEvent/CME";
+	// Where C#'s CalendarDownloader files this environment's session events; empty = its own folder under /mnt/Z/SessionEvent/CME (GetSessionEventDirectoryPath).
+	std::string SessionEventDirectoryPath;
 	// Refuse to start unless the server's CalendarPublisher is running, so strategies always have their calendar.
 	bool IsCalendarRequired = true;
 
@@ -157,6 +157,14 @@ struct CmeServerConfig
 	std::filesystem::path GetFrontMonthsFilePath() const
 	{
 		return GetConfigDirectoryPath() / "FrontMonths.json";
+	}
+
+	// This environment's session events, as C#'s CalendarDownloader files them (Z:\SessionEvent\CME\<environment> on Windows): Production's from CME's Production session list, New Release's from its NRCert list, which also serves Cert. The setting overrides it.
+	std::filesystem::path GetSessionEventDirectoryPath() const
+	{
+		if (!SessionEventDirectoryPath.empty())
+			return SessionEventDirectoryPath;
+		return std::filesystem::path("/mnt/Z/SessionEvent/CME") / std::string(magic_enum::enum_name(Environment == ILink3::Environment::Cert ? ILink3::Environment::NewRelease : Environment));
 	}
 
 	// Today's dollar rates of the currencies the server names, as downloaded at start-up; the server's own rate files are written from it.

@@ -316,7 +316,7 @@ public:
 		const Tools::Timestamp now = Tools::Timestamp::UtcNow();
 		for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
 		{
-			marketSegment->Schedule.store(std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.SessionEventDirectoryPath, marketSegment->MarketSegmentAllocation.MarketSegmentId, now)));
+			marketSegment->Schedule.store(std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.GetSessionEventDirectoryPath(), marketSegment->MarketSegmentAllocation.MarketSegmentId, now)));
 			std::cout << "CmeServer: " << NameOf(*marketSegment) << " hours filed to " << Server::ToChicagoText(marketSegment->Schedule.load()->Horizon) << ".\n";
 		}
 
@@ -820,7 +820,7 @@ private:
 			for (std::unique_ptr<MarketSegment>& marketSegment : _marketSegments)
 				TryCatch([&]()
 				{
-					std::shared_ptr<const Server::MarketSegmentSchedule> schedule = std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.SessionEventDirectoryPath, marketSegment->MarketSegmentAllocation.MarketSegmentId, now));
+					std::shared_ptr<const Server::MarketSegmentSchedule> schedule = std::make_shared<const Server::MarketSegmentSchedule>(Server::MarketSegmentSchedule::Load(_cmeServerConfig.GetSessionEventDirectoryPath(), marketSegment->MarketSegmentAllocation.MarketSegmentId, now));
 					if (schedule->Horizon != marketSegment->Schedule.load()->Horizon)
 						std::cout << "CmeServer: " << NameOf(*marketSegment) << " hours now filed to " << Server::ToChicagoText(schedule->Horizon) << ".\n";
 					marketSegment->Schedule.store(std::move(schedule));
@@ -1186,7 +1186,7 @@ private:
 		if (now >= schedule->StaleFrom)
 		{
 			if (marketSegment.StaleReportedFrom != schedule->StaleFrom)
-				Alert("CmeServer: " + NameOf(marketSegment) + ": its filed hours ran out at " + Server::ToChicagoText(schedule->StaleFrom) + "; is CalendarDownloader filing " + _cmeServerConfig.SessionEventDirectoryPath + "? Treating the segment as live meanwhile");
+				Alert("CmeServer: " + NameOf(marketSegment) + ": its filed hours ran out at " + Server::ToChicagoText(schedule->StaleFrom) + "; is CalendarDownloader filing " + _cmeServerConfig.GetSessionEventDirectoryPath().string() + "? Treating the segment as live meanwhile");
 			marketSegment.StaleReportedFrom = schedule->StaleFrom;
 			return true;
 		}
