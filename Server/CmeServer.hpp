@@ -762,15 +762,16 @@ private:
 			TryCatch([&]()
 			{
 				retryAt = now + Tools::Duration::FromSeconds(FrontMonthsRetrySeconds);
-				DownloadFrontMonths();
+				if (!DownloadFrontMonths())
+					return;
 				_frontMonthsPulledFor = turn;
 				ApplyFrontMonths();
 			});
 		}
 	}
 
-	// Run Scripts/reference-data.py for this environment as a child process and wait for it, at most FrontMonthsDownloadSeconds and never past the server's stop; throws unless it succeeded.
-	void DownloadFrontMonths()
+	// Run Scripts/reference-data.py for this environment as a child process and wait for it, at most FrontMonthsDownloadSeconds and never past the server's stop; throws unless it succeeded. False when the stop ended it: a stop is asked for, not a fault, and the next start pulls again.
+	bool DownloadFrontMonths()
 	{
 		// Step 1: The child, with the server's own output.
 		const std::string script = CmeServerConfig::GetReferenceDataScriptFilePath().string();
@@ -781,21 +782,28 @@ private:
 		if (::posix_spawn(&child, script.c_str(), nullptr, nullptr, arguments, environ) != 0)
 			throw std::runtime_error("CmeServer: cannot start " + std::filesystem::absolute(script).string() + " to refresh the front months");
 
-		// Step 2: Wait, bounded; a stop or the time limit ends the child.
+		// Step 2: Wait, bounded; a stop or the time limit ends the child, and only the time limit is a fault.
 		const Tools::Timestamp deadline = Tools::Timestamp::UtcNow() + Tools::Duration::FromSeconds(FrontMonthsDownloadSeconds);
 		int status = 0;
 		while (::waitpid(child, &status, WNOHANG) == 0)
 		{
-			if (!_isRunning.load(std::memory_order_relaxed) || Tools::Timestamp::UtcNow() > deadline)
+			const bool isStopping = !_isRunning.load(std::memory_order_relaxed);
+			if (isStopping || Tools::Timestamp::UtcNow() > deadline)
 			{
 				::kill(child, SIGTERM);
 				::waitpid(child, &status, 0);
-				throw std::runtime_error("CmeServer: the front-month download did not finish" + std::string(_isRunning.load(std::memory_order_relaxed) ? " within " + std::to_string(FrontMonthsDownloadSeconds) + " s" : " before the server stopped") + "; the flags stay as they are");
+				if (isStopping)
+				{
+					std::cout << "CmeServer: the front-month download was ended by the stop; the flags stay as they are.\n";
+					return false;
+				}
+				throw std::runtime_error("CmeServer: the front-month download did not finish within " + std::to_string(FrontMonthsDownloadSeconds) + " s; the flags stay as they are");
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		}
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 			throw std::runtime_error("CmeServer: the front-month download failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + "); the flags stay as they are, retried in " + std::to_string(FrontMonthsRetrySeconds / 60) + " minutes");
+		return true;
 	}
 
 	// The segments' hours, reread hourly on their own background thread: CME posts the new week on Sunday mornings and may change hours mid-week. A segment whose reread fails keeps the hours it has, alerted.
