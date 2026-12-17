@@ -6,9 +6,10 @@
 //
 // An instrument goes straight through unless it is kept by its orders (Keep here, BookSource::Orders on the builder). A kept
 // instrument holds three books: the venue's 10 levels exactly as CME states them, by price with no window (the builder reads
-// them back for its own removals and restatements, the queue tracker reads them, and the check compares against them), full
-// depth by price from its orders, and the 64-tick window of that depth (the library's MarketByPriceFromOrders, which refills
-// the window from full depth as its best moves). The server shows the venue's book until the orders are whole (the order-book
+// them back for its own removals and restatements, the queue tracker reads them until the server shows the order-built book,
+// and the check compares against them), full depth by price from its orders (the queue tracker's level totals while the server
+// shows the order-built book: every price is known there), and the 64-tick window of that depth (the library's
+// MarketByPriceFromOrders, which refills the window from full depth as its best moves). The server shows the venue's book until the orders are whole (the order-book
 // photo seeded them) and, at the close of an event, the order-built best bid and ask match the venue's in price and quantity;
 // then the server takes the order-built book whole. From there each batch's level writes go out in the order the window took
 // them, so the server's copy makes the same writes and stays the same book. A trade takes its lots off the server's copy at
@@ -260,10 +261,15 @@ public:
 		books.OnMarketByOrderReset = [this](int32_t instrumentId) { OnMarketByOrderReset(instrumentId); };
 		books.OnMarketByOrderSeeded = [this](int32_t instrumentId) { OnMarketByOrderSeeded(instrumentId); };
 		books.ReadSide = [this](int32_t instrumentId, bool isBid, Data::Level* levels, int32_t capacity) { return ReadVenueSide(instrumentId, isBid, levels, capacity); };
-		books.Queue.ReadLevelQuantity = [this](int32_t instrumentId, bool isBid, int32_t ticks) { return ReadVenueQuantity(instrumentId, isBid, ticks); };
+		books.ReadQuantity = [this](int32_t instrumentId, bool isBid, int32_t ticks) { return ReadVenueQuantity(instrumentId, isBid, ticks); };
+		books.Queue.ReadLevelQuantity = [this](int32_t instrumentId, bool isBid, int32_t ticks) { return ReadQueueQuantity(instrumentId, isBid, ticks); };
 		books.Queue.IsPriceVisible = [this](int32_t instrumentId, bool isBid, int32_t ticks)
 		{
-			// Visible when the venue shows fewer than its ten levels on the side, or the price is at or better than its tenth.
+			// Every price is visible while the server shows the order-built book: its full depth holds every order. Otherwise visible when the venue
+			// shows fewer than its ten levels on the side, or the price is at or better than its tenth.
+			const Book* book = Find(instrumentId);
+			if (book != nullptr && book->ShowsOrders)
+				return true;
 			Data::Level levels[10];
 			const int32_t count = ReadVenueSide(instrumentId, isBid, levels, 10);
 			return count < 10 || (isBid ? ticks >= levels[9].Ticks : ticks <= levels[9].Ticks);
@@ -357,6 +363,15 @@ private:
 			return (isBid ? book->VenueBook.Bids : book->VenueBook.Asks).GetQuantity(ticks);
 		const Data::MarketByPrice64& publishedBook = ReadPublishedBook(instrumentId);
 		return isBid ? publishedBook.Bids.GetQuantity(ticks) : publishedBook.Asks.GetQuantity(ticks);
+	}
+
+	// The level total the queue tracker settles against: full depth from the orders while the server shows the order-built book, otherwise the venue's.
+	int32_t ReadQueueQuantity(int32_t instrumentId, bool isBid, int32_t ticks) const
+	{
+		const Book* book = Find(instrumentId);
+		if (book != nullptr && book->ShowsOrders)
+			return book->FromOrders.GetQuantity(isBid ? Data::Side::Buy : Data::Side::Sell, ticks);
+		return ReadVenueQuantity(instrumentId, isBid, ticks);
 	}
 
 	// A venue tick from the builder: on to the server unless the instrument shows its order-built book, and at an event's close the check that decides which book it shows.

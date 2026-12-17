@@ -228,6 +228,8 @@ public:
 
 	// Wired by the owner: the authoritative book's current levels for one side (best first), for expanding bulk deletes and emitting removals.
 	std::function<int32_t(int32_t instrumentId, bool isBid, Data::Level* levels, int32_t capacity)> ReadSide;
+	// Wired by the owner: the same book's quantity at one price, for restating a traded price at what it held before the trade.
+	std::function<int32_t(int32_t instrumentId, bool isBid, int32_t ticks)> ReadQuantity;
 
 	// Counters for judgement: how the recovery machinery has been exercised.
 	uint64_t PacketGaps = 0;        // channel packet-sequence gaps (each marks everything stale)
@@ -1441,13 +1443,13 @@ private:
 		const std::span<const uint8_t> src(_tradeBuffer, static_cast<size_t>(trade.SizeOf()));
 
 		// Step 1: The restatement, on the side the aggressor traded against: a book still awaiting its snapshot is rebuilt whole, and a trade with no aggressor moves no book.
-		if (instrument.Synced && direction != 0 && Queue.ReadLevelQuantity)
+		if (instrument.Synced && direction != 0 && ReadQuantity)
 		{
 			const bool restingIsBid = direction < 0;
 			Pending& pending = _pending[static_cast<size_t>(slot)];
 			for (const Data::Level& level : trade.LevelsAsSpan(src))
 			{
-				const int32_t restingQuantity = Queue.ReadLevelQuantity(instrument.InstrumentId, restingIsBid, level.Ticks);
+				const int32_t restingQuantity = ReadQuantity(instrument.InstrumentId, restingIsBid, level.Ticks);
 				if (restingQuantity == 0)
 					continue;   // the server leaves a price it does not hold alone
 				if (!RestatePending(pending, restingIsBid, level.Ticks, restingQuantity))
